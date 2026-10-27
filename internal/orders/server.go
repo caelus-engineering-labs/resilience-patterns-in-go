@@ -60,8 +60,12 @@ func (s *Server) Routes() http.Handler {
 		if b := s.Inventory.Bulkhead; b != nil {
 			inFlight = fmt.Sprintf("%d of %d", b.InFlight(), b.cfg.MaxConcurrent)
 		}
+		budget := "no budget"
+		if b := s.Inventory.Retry.Budget; b != nil {
+			budget = fmt.Sprintf("%.1f of %.0f", b.Balance(), b.cfg.Max)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "inventory_circuit": circuit,
-			"inventory_in_flight": inFlight, "pending_orders": s.book.pendingCount()})
+			"inventory_in_flight": inFlight, "pending_orders": s.book.pendingCount(), "retry_budget": budget})
 	})
 	mux.HandleFunc("GET /orders/{id}", func(w http.ResponseWriter, r *http.Request) {
 		o, ok := s.book.get(r.PathValue("id"))

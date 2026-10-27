@@ -166,7 +166,7 @@ func (c *InventoryClient) ReserveWithKey(ctx context.Context, key, sku string, q
 	}
 	what := fmt.Sprintf("%s x%d", sku, qty)
 	var res Reservation
-	err := c.Retry.Do(ctx, func() error {
+	err := c.Retry.DoNamed(ctx, what, func() error {
 		var err error
 		res, err = c.hedged(ctx, what, attempt)
 		return err

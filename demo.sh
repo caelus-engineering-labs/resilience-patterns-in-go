@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Load shedding demo. Inventory has 4 workers at 100ms a request: 40 requests
-# a second at most. Orders arrive at 80 a second for 4 seconds, twice what
-# inventory can do, first without load shedding, then with it, then with
-# half of them marked as background work. Orders runs with its own bulkhead
-# turned off, so nothing on the caller's side holds the load back: inventory
-# has to protect itself.
+# Retry budget demo. Runs inventory plus two copies of orders, the same in
+# every way except that one has a retry budget of 10% (:8090) and one does not
+# (:8091). Both retry up to 4 attempts per call. Then inventory fails a little,
+# fails completely, and is overloaded, and the demo counts how many calls each
+# copy made to inventory for the same orders.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -22,14 +21,15 @@ trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
 # "<time><TAB><name> | <message>", so lines can be put back in time order.
 run() {
   local name=$1; shift
-  "$@" 2> >(awk -v n="$name" '{ t = $2; sub(/^[0-9\/]+ [0-9:.]+ /, ""); printf "%s\t      %-10s| %s\n", t, n, $0; fflush() }' >> "$log") &
+  "$@" 2> >(awk -v n="$name" '{ t = $2; sub(/^[0-9\/]+ [0-9:.]+ /, ""); printf "%s\t      %-18s| %s\n", t, n, $0; fflush() }' >> "$log") &
   pids+=($!)
 }
-run inventory bin/inventory -addr :9001
-# No bulkhead, a lenient breaker and no fallback: this demo is about what
-# inventory does on its own. Timeouts, retries and deadlines stay on.
-run orders    bin/orders -addr :8090 -inventory http://localhost:9001 -timeout 300ms \
-                -bulkhead-max 0 -breaker-failures 1000 -fallback=false -rate-strategy none
+# Breaker, fallback and bulkhead out of the way: this demo is about retries alone.
+common=(-inventory http://localhost:9001 -timeout 300ms -attempts 4 -bulkhead-max 0
+        -breaker-failures 100000 -fallback=false -rate-strategy none)
+run inventory           bin/inventory -addr :9001
+run orders              bin/orders -addr :8090 "${common[@]}" -retry-budget-ratio 0.1
+run "orders (no budget)" bin/orders -addr :8091 "${common[@]}" -retry-budget-ratio 0
 sleep 1
 
 seen=$(wc -l < "$log")
@@ -37,42 +37,39 @@ grab_logs() { sleep 0.3; logs=$(tail -n +"$((seen + 1))" "$log" | sort -s -t $'\
 admin() { curl -s -o /dev/null -X PUT -d "$2" "http://localhost:9001/admin/$1"; grab_logs; }
 header() { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; }
 
-# load [loadgen flags]: 80 orders a second for 4 seconds, then what inventory did
+# load <port> [loadgen flags]: orders through one copy, then how many calls reached inventory
 load() {
-  bin/loadgen -rate 80 -for 4s "$@"
+  local port=$1; shift
+  [[ $port == 8090 ]] && echo "  orders WITH a 10% retry budget:" || echo "  orders WITHOUT a retry budget:"
+  bin/loadgen -url "http://localhost:$port/orders" -totals "$@" | sed '/^$/d'
   grab_logs
-  echo
-  awk '/inventory .*POST \/reservations/ {
-         if (/ -> 201/) ok++
-         else if (/ SHED /) shed++
-         else if (/ stopped:| -> abandoned/) gaveup++
-       } END {
-         printf "  inventory: %d reserved | %d shed on arrival, costing no worker time | %d abandoned in the queue or half-done\n", ok, shed, gaveup
-       }' <<<"$logs"
-  echo "  from inventory's log:"
-  { grep -E ' SHED ' <<<"$logs" | head -1; grep -E 'stopped:' <<<"$logs" | head -1; } || true
+  awk '/inventory .*POST \/reservations/ { calls++ } /retry budget: no retry/ { refused++ }
+       END { printf "      => %d calls reached inventory%s\n", calls, refused ? sprintf(", %d retries refused by the budget", refused) : "" }' <<<"$logs"
+  grep -m1 'retry budget: no retry' <<<"$logs" || true
 }
 
+header "1. Inventory fails 1 call in 20 (5%): 40 orders a second for 3 seconds" \
+  "Ordinary bad luck. Each failure is retried and the order goes through. The budget" \
+  "earns 4 retries a second here and only about 2 are needed, so it never gets in the way."
+admin faults '{"fail_rate":0.05}'
+load 8091 -rate 40 -for 3s
+load 8090 -rate 40 -for 3s
+
+header "2. Inventory fails every call: the same 40 orders a second" \
+  "Retrying cannot help, but without a budget every order still makes 4 attempts:" \
+  "4 times the load, on a service that is already failing. That is a retry storm." \
+  "With the budget, the saved-up retries go first, then orders stop retrying."
+admin faults '{"fail_rate":1}'
+load 8091 -rate 40 -for 3s
+load 8090 -rate 40 -for 3s
+
+header "3. Overloaded, as in 09-load-shedding: 80 orders a second, room for 40, shedding on" \
+  "A shed request is worth retrying, a moment later. But each retry is one more request" \
+  "for inventory to refuse. With the budget, there are far fewer of them, and about as" \
+  "many orders go through: inventory's capacity is the limit either way."
 admin faults '{"latency":"100ms","workers":4}'
-admin shedding '{"max_queue":0}'
-
-header "1. WITHOUT load shedding: 80 orders a second for 4 seconds, against room for 40" \
-  "Every order joins inventory's queue, so the queue only grows. Soon every request waits" \
-  "longer than orders' 300ms timeout. It gives up, retries, and joins the back of the queue" \
-  "again. Inventory stays busy all the time, yet almost nothing it does arrives in time."
-load
-
-sleep 2
-header "2. WITH load shedding: at most 4 may wait for a worker, the rest are refused at once" \
-  "The queue stays short, so whatever is accepted is done in time. The refusals (503," \
-  "X-Load-Shed) cost inventory nothing. Orders retries them after a jittered backoff, which" \
-  "spreads them out. Inventory now confirms about the 40 a second it has room for."
 admin shedding '{"max_queue":4,"max_queue_low":0}'
-load
-
+load 8091 -rate 80 -for 4s
 sleep 2
-header "3. The same, with half the orders marked as background work (X-Priority: low)" \
-  "Low priority may not wait at all: it gets a worker only if one is free right now. When" \
-  "inventory is full, background work is refused first, and customers keep the queue."
-load -low 0.5
+load 8090 -rate 80 -for 4s
 echo

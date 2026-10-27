@@ -29,7 +29,8 @@ Each pattern builds on the one before it.
 | `06-fallback` | Accept orders as pending while inventory is unavailable, and reserve them later |
 | `07-hedged-requests` | Send another copy of a slow call and take the first answer |
 | `08-deadline-propagation` | A time budget per order, shared with inventory so it can refuse or stop work nobody will wait for |
-| `09-load-shedding` | Inventory refuses work it has no room for, background work first, instead of letting a queue grow (**this branch**) |
+| `09-load-shedding` | Inventory refuses work it has no room for, background work first, instead of letting a queue grow |
+| `10-retry-budget` | Cap retries across all calls at about 10% of traffic, so retrying never multiplies the load (**this branch**) |
 
 ## Layout
 
@@ -40,6 +41,7 @@ Each pattern builds on the one before it.
 | [internal/inventory/server.go](internal/inventory/server.go) | Inventory HTTP API, admin endpoint, one access-log line per request |
 | [internal/orders/client.go](internal/orders/client.go) | `InventoryClient`, where every resilience pattern is added. The timeout is in `reserveOnce`; `Reserve` wraps it in the breaker, the bulkhead, then the retry loop |
 | [internal/orders/retry.go](internal/orders/retry.go) | `RetryPolicy` and `Retryable`: the retry pattern itself |
+| [internal/orders/budget.go](internal/orders/budget.go) | `RetryBudget`: retries as a share of calls, shared by all of them |
 | [internal/orders/breaker.go](internal/orders/breaker.go) | `Breaker`: the circuit breaker, about 150 lines with comments |
 | [internal/orders/bulkhead.go](internal/orders/bulkhead.go) | `Bulkhead`: a buffered channel used as a semaphore, about 60 lines |
 | [internal/orders/ratelimit.go](internal/orders/ratelimit.go) | `Limiter` interface, `NewLimiter`, and the `RateLimit` middleware that answers 429 and logs every decision |
@@ -50,7 +52,7 @@ Each pattern builds on the one before it.
 | [internal/inventory/shedding.go](internal/inventory/shedding.go) | Inventory's load shedder and its admin endpoint |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
 | [cmd/loadgen](cmd/loadgen/main.go) | Sends orders at a steady rate and reports, second by second, how many were confirmed, shed or late |
-| [demo.sh](demo.sh) | Sends inventory twice the load it can handle, without load shedding, with it, and with half the load marked as background work |
+| [demo.sh](demo.sh) | Sends the same orders through orders with and without a retry budget while inventory fails a little, fails completely, and is overloaded, and counts the calls |
 
 ## Run it
 
@@ -1000,7 +1002,7 @@ curl -X PUT -d '{"max_queue":0}'                   localhost:9001/admin/shedding
 
 ### What the demo shows
 
-`./demo.sh` gives inventory 4 workers at 100 ms per request, room for 40 a
+The demo on `09-load-shedding` gives inventory 4 workers at 100 ms per request, room for 40 a
 second. Orders runs with its own bulkhead off, so nothing on the caller's
 side holds the load back. [`cmd/loadgen`](cmd/loadgen/main.go) then sends
 80 orders a second for 4 seconds, twice the capacity, and reports what
@@ -1043,8 +1045,86 @@ customer orders 161 confirmed of 172, background orders 5 of 148.
   follow their own backoff. A better client would wait at least as long as
   `Retry-After` asks.
 - **Shed retries still cost something.** In step 2, 320 orders made 768
-  shed attempts on top of 170 successful ones. Each is cheap, but a retry
-  budget in orders (retries at most, say, 10% of calls) would cut them down.
+  shed attempts on top of 170 successful ones. Each is cheap, but the retry
+  budget in `10-retry-budget` cuts them down.
+
+## The retry budget pattern
+
+The retry policy from `02-retry-pattern` works call by call: "up to 4
+attempts". That is fine while a few calls fail. When *every* call fails, it
+means 4 times the load, on a service that is already failing, from every
+caller at once. This is a **retry storm**, and it can keep a service down
+after the original cause has gone. The circuit breaker helps, but only once
+failures come in a row, and it is all or nothing.
+
+A retry budget works across calls instead. One budget is shared by every
+call orders makes:
+
+- each first attempt **deposits** 0.1 of a retry (`-retry-budget-ratio`);
+- time deposits 2 retries a second as well (`-retry-budget-min`), so a
+  client with little traffic can still retry now and then;
+- each retry **withdraws** 1, and with less than 1 left the retry is not
+  made: the call fails with its last error;
+- the balance is capped (`-retry-budget-max`), so a long quiet spell
+  cannot save up a storm.
+
+The result: retries add at most about 10% to the load, however bad things
+get. While failures are rare, the budget always has room, and nothing
+changes.
+
+```sh
+go run ./cmd/orders -retry-budget-ratio 0.1 -retry-budget-min 2 -retry-budget-max 10   # the defaults
+go run ./cmd/orders -retry-budget-ratio 0                                               # no budget
+curl localhost:8090/healthz                                                             # "retry_budget":"7.3 of 10"
+```
+
+### The decisions that matter
+
+1. **Shared, not per call.** The budget is one balance for all of orders'
+   calls to inventory, because the question it answers is "how much extra
+   load are we adding?", not "how hard should this one call try?".
+2. **Proportional, not on or off.** The breaker stops everything once
+   failures come in a row. The budget never stops first attempts; it only
+   stops multiplying them. With 50% of calls failing (not enough in a row to
+   open a breaker), retries would otherwise add 90% to the load; with the
+   budget they add 10%.
+3. **Keep the real error.** A retry the budget refuses fails with the error
+   it would have retried, wrapped in `ErrNoRetryBudget`. The order's status
+   (`502`, `503`, `504`) and the fallback work exactly as before.
+4. **Checked last.** The budget is consulted only for a retry that is worth
+   making and has time to run: after `Retryable`, the attempt limit and the
+   deadline. A business answer or an expired deadline never spends any of it.
+
+### What the demo shows
+
+`./demo.sh` runs two copies of orders that differ only in the budget, both
+retrying up to 4 attempts, and counts how many calls reach inventory for
+the same orders:
+
+| Inventory | Without a budget | With a 10% budget |
+|---|---|---|
+| fails 5% of calls, 40 orders/s for 3s | all 120 confirmed, 128 calls | all 120 confirmed, 127 calls |
+| fails every call, 40 orders/s for 3s | 120 failed, **480 calls** (4x), median 0.18s | 120 failed, **147 calls**, median 0.00s |
+| overloaded with shedding on, 80 orders/s for 4s | 168 confirmed, **1688 calls** | 164 confirmed, **572 calls** |
+
+When failures are rare, the budget is invisible. When everything fails, it
+cuts the calls by more than two thirds, and the orders fail faster too,
+because they no longer wait through retries that cannot help. Under
+overload, about as many orders go through either way, because inventory's
+capacity is the limit, but inventory has to refuse a third as many requests.
+
+```
+orders | retry budget: no retry for PAPERCLIP x1, 0.6 of 10 left (earning 10% of calls + 2/s)
+```
+
+### Kept simple on purpose
+
+- **One budget for everything.** Calls of different kinds, or to different
+  instances, share one balance. A larger service might keep one per
+  dependency, or per endpoint.
+- **Every retry costs the same.** A hedge (`07-hedged-requests`) is extra
+  load too, but it does not draw on the budget here. gRPC's retry policy
+  and Finagle both count hedges and retries against the same budget.
 
 ## What is done, and what is left
 
@@ -1056,10 +1136,11 @@ customer orders 161 confirmed of 172, background orders 5 of 148.
 6. ~~No limit on callers.~~ Done in `05-rate-limiter`.
 7. ~~No answer to slow outliers.~~ Done in `07-hedged-requests`.
 8. ~~No overall time limit.~~ Done in `08-deadline-propagation`.
-9. ~~No defence inside inventory.~~ Done in this branch.
+9. ~~No defence inside inventory.~~ Done in `09-load-shedding`.
+10. ~~Retries that multiply the load.~~ Done in this branch.
 
-Patterns not covered here, each of which would fit the same setup: retry
-budgets and adaptive concurrency limits.
+Patterns not covered here, which would fit the same setup: adaptive
+concurrency limits.
 
 These choices from the baseline still hold:
 

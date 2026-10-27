@@ -30,6 +30,7 @@ func main() {
 	dur := flag.Duration("for", 4*time.Second, "how long to keep sending")
 	low := flag.Float64("low", 0, "share (0..1) of orders sent with X-Priority: low")
 	sku := flag.String("sku", "PAPERCLIP", "what to order")
+	totals := flag.Bool("totals", false, "print only the totals, one line per priority")
 	flag.Parse()
 
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -71,12 +72,13 @@ func main() {
 	wg.Wait()
 
 	for _, p := range []string{"normal", "low"} {
-		report(p, results)
+		report(p, results, *totals)
 	}
 }
 
 // report prints one table for one priority: a row per second, and a total.
-func report(priority string, all []result) {
+// With totalsOnly, just the total.
+func report(priority string, all []result, totalsOnly bool) {
 	var rs []result
 	for _, r := range all {
 		if r.priority == priority {
@@ -86,14 +88,20 @@ func report(priority string, all []result) {
 	if len(rs) == 0 {
 		return
 	}
-	fmt.Printf("\n  %s priority, by the second each order was sent in:\n", priority)
-	fmt.Printf("    %-6s  %5s  %9s  %9s  %9s  %6s  %s\n", "second", "sent", "confirmed", "shed 503", "late 504", "other", "median time")
+	if !totalsOnly {
+		fmt.Printf("\n  %s priority, by the second each order was sent in:\n", priority)
+	}
+	first := "second"
+	if totalsOnly {
+		first = ""
+	}
+	fmt.Printf("    %-6s  %5s  %9s  %9s  %9s  %10s  %6s  %s\n", first, "sent", "confirmed", "shed 503", "late 504", "failed 502", "other", "median time")
 	last := 0
 	for _, r := range rs {
 		last = max(last, r.second)
 	}
 	row := func(label string, keep func(result) bool) {
-		var n, ok, shed, late, other int
+		var n, ok, shed, late, failed, other int
 		var times []time.Duration
 		for _, r := range rs {
 			if !keep(r) {
@@ -108,6 +116,8 @@ func report(priority string, all []result) {
 				shed++
 			case 504:
 				late++
+			case 502:
+				failed++
 			default:
 				other++
 			}
@@ -116,9 +126,9 @@ func report(priority string, all []result) {
 			return
 		}
 		slices.Sort(times)
-		fmt.Printf("    %-6s  %5d  %9d  %9d  %9d  %6d  %.2fs\n", label, n, ok, shed, late, other, times[len(times)/2].Seconds())
+		fmt.Printf("    %-6s  %5d  %9d  %9d  %9d  %10d  %6d  %.2fs\n", label, n, ok, shed, late, failed, other, times[len(times)/2].Seconds())
 	}
-	for s := 1; s <= last; s++ {
+	for s := 1; s <= last && !totalsOnly; s++ {
 		row(fmt.Sprint(s), func(r result) bool { return r.second == s })
 	}
 	row("total", func(result) bool { return true })

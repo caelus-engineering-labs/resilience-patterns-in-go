@@ -23,12 +23,21 @@ type RetryPolicy struct {
 
 	// OnRetry, if set, is called before each wait. Handy for logs and tests.
 	OnRetry func(attempt int, err error, wait time.Duration)
+
+	// Budget, if set, caps retries across all calls, not just per call.
+	Budget *RetryBudget
 }
 
 // Do calls op until it succeeds, fails with an error that is not worth
 // retrying, runs out of attempts, or ctx is done.
 func (p RetryPolicy) Do(ctx context.Context, op func() error) error {
+	return p.DoNamed(ctx, "a call", op)
+}
+
+// DoNamed is Do, with a name for the call to use in log lines.
+func (p RetryPolicy) DoNamed(ctx context.Context, what string, op func() error) error {
 	attempts := max(p.MaxAttempts, 1)
+	p.Budget.deposit()
 	for attempt := 1; ; attempt++ {
 		err := op()
 		switch {
@@ -50,6 +59,9 @@ func (p RetryPolicy) Do(ctx context.Context, op func() error) error {
 			// The deadline would pass before the next try even starts.
 			return fmt.Errorf("%w to retry after attempt %d (%v left, next try in %v): %w", ErrNoTimeLeft,
 				attempt, time.Until(deadline).Round(time.Millisecond), wait.Round(time.Millisecond), err)
+		}
+		if err := p.Budget.withdraw(what, err); err != nil {
+			return err // worth retrying, but the budget is spent
 		}
 		if p.OnRetry != nil {
 			p.OnRetry(attempt, err, wait)

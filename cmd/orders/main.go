@@ -20,6 +20,10 @@ func main() {
 	flag.IntVar(&retry.MaxAttempts, "attempts", 4, "tries per reservation, including the first (1 = no retries)")
 	flag.DurationVar(&retry.BaseDelay, "backoff", 50*time.Millisecond, "upper bound of the first retry wait, doubled each time")
 	flag.DurationVar(&retry.MaxDelay, "max-backoff", time.Second, "upper bound of any retry wait")
+	var budget orders.RetryBudgetConfig
+	flag.Float64Var(&budget.Ratio, "retry-budget-ratio", 0.1, "retries earned per call, shared by all calls: 0.1 = about 10% extra load at most (0 = no budget)")
+	flag.Float64Var(&budget.PerSec, "retry-budget-min", 2, "retries earned per second regardless of traffic")
+	flag.Float64Var(&budget.Max, "retry-budget-max", 10, "most retries that can be saved up")
 	var breaker orders.BreakerConfig
 	flag.IntVar(&breaker.FailureThreshold, "breaker-failures", 5, "consecutive inventory failures that open the circuit (0 = no breaker)")
 	flag.DurationVar(&breaker.OpenFor, "breaker-open-for", 5*time.Second, "how long an open circuit refuses calls before letting a trial call through")
@@ -44,6 +48,10 @@ func main() {
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds) // fine enough to order lines across services
 
+	if budget.Ratio > 0 {
+		retry.Budget = orders.NewRetryBudget(budget, log.Printf)
+		log.Printf("retry budget: %.0f%% of calls + %.0f/s, at most %.0f saved up", budget.Ratio*100, budget.PerSec, budget.Max)
+	}
 	retry.OnRetry = func(attempt int, err error, wait time.Duration) {
 		log.Printf("attempt %d/%d failed: %v; retrying in %v", attempt, retry.MaxAttempts, err, wait.Round(time.Millisecond))
 	}

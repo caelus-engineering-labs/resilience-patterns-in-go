@@ -18,6 +18,7 @@ func main() {
 	flag.Float64Var(&cfg.FailRate, "fail-rate", 0, "probability (0..1) of a 503")
 	flag.Float64Var(&cfg.FailAfterRate, "fail-after-rate", 0, "probability (0..1) of doing the work, then a 503")
 	flag.Parse()
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds) // fine enough to order lines across services
 
 	srv := &inventory.Server{
 		Store: inventory.NewStore(map[string]int{

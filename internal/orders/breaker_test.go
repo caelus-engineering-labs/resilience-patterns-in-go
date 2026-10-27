@@ -3,6 +3,8 @@ package orders
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -130,5 +132,40 @@ func TestNilBreakerLetsEverythingThrough(t *testing.T) {
 		if called, _ := run(b, errDown); !called {
 			t.Fatal("nil breaker refused a call")
 		}
+	}
+}
+
+// The log is how people watch the breaker, so its story is part of the
+// contract: every count change and transition, each with its reason.
+func TestBreakerNarratesTheCycle(t *testing.T) {
+	var lines []string
+	b := NewBreaker(BreakerConfig{FailureThreshold: 3, OpenFor: time.Second}, IsInventoryFailure,
+		func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) })
+	now := time.Unix(0, 0)
+	b.now = func() time.Time { return now }
+
+	run(b, errDown)
+	run(b, nil)
+	run(b, errDown)
+	run(b, errDown)
+	run(b, errDown)
+	now = now.Add(time.Second)
+	run(b, errDown)
+	now = now.Add(time.Second)
+	run(b, nil)
+
+	want := []string{
+		"inventory failure 1 of 3 in a row, circuit stays CLOSED",
+		"inventory answered, failure count reset (was 1 of 3), circuit stays CLOSED",
+		"inventory failure 1 of 3 in a row, circuit stays CLOSED",
+		"inventory failure 2 of 3 in a row, circuit stays CLOSED",
+		"circuit CLOSED -> OPEN: 3 inventory failures in a row. Refusing calls for 1s",
+		"circuit OPEN -> HALF-OPEN: 1s is up, letting one trial call through to see if inventory is back",
+		"circuit HALF-OPEN -> OPEN: trial call failed (down). Refusing calls for another 1s",
+		"circuit OPEN -> HALF-OPEN: 1s is up, letting one trial call through to see if inventory is back",
+		"circuit HALF-OPEN -> CLOSED: trial call succeeded, inventory is back. Calls flow normally again",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("got:\n%s\n\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
 }

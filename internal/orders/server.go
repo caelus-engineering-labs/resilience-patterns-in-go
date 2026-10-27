@@ -65,7 +65,7 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 		log.Printf("%s -> 409 out of stock (%v)", what, took)
 		writeError(w, http.StatusConflict, err)
 	case errors.Is(err, ErrCircuitOpen):
-		log.Printf("%s -> 503 not calling inventory: %v (%v)", what, err, took)
+		log.Printf("%s -> 503 refused by the breaker, inventory not called: %v (%v)", what, err, took)
 		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("inventory unavailable: %w", err))
 	case r.Context().Err() != nil:
 		log.Printf("%s -> caller hung up after %v, nobody to answer", what, took)

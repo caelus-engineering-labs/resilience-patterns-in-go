@@ -303,7 +303,7 @@ curl localhost:8090/healthz                                    # {"inventory_cir
 
 In code, the same two settings are a `BreakerConfig`, passed to
 `NewBreaker` together with the function that decides what counts as a
-failure.
+failure and a `log.Printf`-style function for the narration below.
 
 ### The decisions that matter
 
@@ -336,17 +336,56 @@ Inventory hangs, then recovers:
 | Scenario | What happens |
 |---|---|
 | 2. Inventory hangs, no breaker | 3 orders, 5.0 s, 12 calls reach inventory. Every order pays for 4 timeouts |
-| 3. Same, with the breaker | 6 orders, 2.75 s, 5 calls reach inventory. The circuit opens during order 2. Orders 3-6 get `503` in 0.00 s |
+| 3. Same, with the breaker | 6 orders, about 2.9 s, 5 calls reach inventory. The circuit opens during order 2. Orders 3-6 get `503` in 0.00 s |
 | 4. 3 s later, still down | `open -> half-open`, one trial call times out, `half-open -> open` |
 | 5. Inventory recovers | Still `503` until the open period ends. Then the trial succeeds, `half-open -> closed`, orders flow |
 
-The state changes appear in the orders log:
+### Reading the log
+
+The breaker narrates itself in the orders log, one line per change and
+always with the reason. States are in capitals so they stand out:
 
 ```
-  orders, breaker     LAPTOP-14 x1  ->  201   0.00s  confirmed as ord-2
-      orders              | inventory circuit open -> half-open
+inventory failure 1 of 5 in a row, circuit stays CLOSED
+inventory answered, failure count reset (was 1 of 5), circuit stays CLOSED
+inventory failure 4 of 5 in a row, circuit stays CLOSED
+circuit CLOSED -> OPEN: 5 inventory failures in a row. Refusing calls for 3s
+circuit OPEN -> HALF-OPEN: 3s is up, letting one trial call through to see if inventory is back
+circuit HALF-OPEN -> OPEN: trial call failed (inventory timed out: no answer within 300ms). Refusing calls for another 3s
+circuit HALF-OPEN -> CLOSED: trial call succeeded, inventory is back. Calls flow normally again
+```
+
+A refused call shows up on the order's own line as `503 refused by the
+breaker, inventory not called`. `TestBreakerNarratesTheCycle` pins this
+wording down.
+
+In the demo, each order line also shows the circuit state *after* that
+order, and the log lines of both services follow it in time order (the
+services log with microsecond timestamps so the demo can sort them).
+Here is the outage reaching the threshold:
+
+```
+  orders, breaker     LAPTOP-14 x1  ->  504   1.36s  circuit CLOSED     giving up after 4 attempts: ...
+      orders              | inventory failure 1 of 5 in a row, circuit stays CLOSED
+      ...
+      orders              | inventory failure 4 of 5 in a row, circuit stays CLOSED
+  orders, breaker     LAPTOP-14 x1  ->  503   0.34s  circuit OPEN       inventory unavailable: circuit open, next trial call in 2.96s
+      orders              | circuit CLOSED -> OPEN: 5 inventory failures in a row. Refusing calls for 3s
+      orders              | attempt 1/4 failed: inventory timed out: no answer within 300ms; retrying in 39ms
+      inventory           | POST /reservations -> abandoned after 300ms, caller hung up
+      orders              | LAPTOP-14 x1 -> 503 refused by the breaker, inventory not called: circuit open, next trial call in 2.96s (342ms)
+  orders, breaker     LAPTOP-14 x1  ->  503   0.00s  circuit OPEN       inventory unavailable: circuit open, next trial call in 2.742s
+      orders              | LAPTOP-14 x1 -> 503 refused by the breaker, inventory not called: circuit open, next trial call in 2.742s (0s)
+```
+
+And recovery, a few seconds later:
+
+```
+  orders, breaker     LAPTOP-14 x1  ->  201   0.00s  circuit CLOSED     confirmed as ord-2
+      orders              | circuit OPEN -> HALF-OPEN: 3s is up, letting one trial call through to see if inventory is back
       inventory           | POST /reservations -> 201 Created (0s)
-      orders              | inventory circuit half-open -> closed
+      orders              | circuit HALF-OPEN -> CLOSED: trial call succeeded, inventory is back. Calls flow normally again
+      orders              | LAPTOP-14 x1 -> 201 ord-2 confirmed in 2ms
 ```
 
 ### Kept simple on purpose

@@ -15,10 +15,12 @@ log=bin/demo.log
 pids=()
 trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
 
-# run <name> <command...>: start a service, prefixing its log lines with its name
+# run <name> <command...>: start a service. Each log line goes to $log as
+# "<time><TAB>      <name> | <message>", so lines from different services can be
+# put back in time order.
 run() {
   local name=$1; shift
-  "$@" 2> >(awk -v n="$name" '{ sub(/^[0-9\/]+ [0-9:]+ /, ""); printf "      %-20s| %s\n", n, $0; fflush() }' >> "$log") &
+  "$@" 2> >(awk -v n="$name" '{ t = $2; sub(/^[0-9\/]+ [0-9:.]+ /, ""); printf "%s\t      %-20s| %s\n", t, n, $0; fflush() }' >> "$log") &
   pids+=($!)
 }
 open_for=3
@@ -34,14 +36,14 @@ inventory_calls=0
 skip_logs() { sleep 0.1; seen=$(wc -l < "$log"); }
 show_logs() {
   sleep 0.1
-  local new; new=$(tail -n +"$((seen + 1))" "$log")
+  local new; new=$(tail -n +"$((seen + 1))" "$log" | sort -s -t $'\t' -k1,1 | cut -f2-)
   [[ -n $new ]] && echo "$new"
   inventory_calls=$((inventory_calls + $(grep -c 'inventory .*POST /reservations' <<<"$new" || true)))
   seen=$(wc -l < "$log")
 }
 
 faults()  { curl -s -o /dev/null -X PUT -d "$1" http://localhost:9001/admin/faults; skip_logs; }
-circuit() { echo "  circuit is now: $(curl -s localhost:8090/healthz | sed -E 's/.*"inventory_circuit":"([^"]*)".*/\1/')"; }
+circuit() { curl -s localhost:8090/healthz | sed -E 's/.*"inventory_circuit":"([^"]*)".*/\1/' | tr a-z A-Z; }
 header()  { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; echo; }
 tally()   { # tally <label> <orders> <start seconds>
   printf '  => %s: %d orders in %.2fs, %d calls reached inventory\n' "$1" "$2" "$(echo "$(now) - $3" | bc)" "$inventory_calls"
@@ -49,8 +51,9 @@ tally()   { # tally <label> <orders> <start seconds>
 now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 
 # order <sku> <qty> [port]
+# Prints: which orders, what, status, time, the circuit state after the order, details.
 order() {
-  local port=${3:-8090} label code t body detail
+  local port=${3:-8090} label code t body detail state
   [[ $port == 8090 ]] && label="orders, breaker" || label="orders, no breaker"
   rm -f bin/body
   read -r code t < <(curl -s -o bin/body -w '%{http_code} %{time_total}\n' --max-time 10 \
@@ -60,14 +63,14 @@ order() {
     201) detail="confirmed as $(sed -E 's/.*"id":"([^"]*)".*/\1/' <<<"$body")" ;;
     *)   detail=$(sed -E 's/.*"error":"([^"]*)".*/\1/' <<<"$body") ;;
   esac
-  printf '  %-18s  %s x%s  ->  %-3s  %5.2fs  %s\n' "$label" "$1" "$2" "$code" "$t" "$detail"
+  [[ $port == 8090 ]] && state="circuit $(circuit)" || state="no circuit"
+  printf '  %-18s  %s x%s  ->  %-3s  %5.2fs  %-17s  %s\n' "$label" "$1" "$2" "$code" "$t" "$state" "$detail"
   show_logs
 }
 
 header "1. Healthy" \
   "Calls go through. Successes keep the failure count at zero, so the circuit stays closed."
 order LAPTOP-14 1
-circuit
 
 header "2. Inventory hangs (every call takes 30s): WITHOUT a breaker" \
   "Each order pays for 4 attempts x 300ms timeout, and inventory gets every one of them."
@@ -82,14 +85,12 @@ header "3. Same outage, WITH the breaker (opens after 5 failures in a row)" \
 inventory_calls=0; start=$(now)
 for _ in 1 2 3 4 5 6; do order LAPTOP-14 1; done
 tally "breaker" 6 "$start"
-circuit
 
 header "4. ${open_for}s later, inventory is still down" \
   "The circuit lets ONE trial call through (half-open). It times out, so the circuit opens again."
 sleep "$open_for"
 order LAPTOP-14 1
 order LAPTOP-14 1
-circuit
 
 header "5. Inventory recovers" \
   "Nothing changes until the open period ends: the breaker does not know yet." \
@@ -99,5 +100,4 @@ order LAPTOP-14 1
 sleep "$open_for"
 order LAPTOP-14 1
 order LAPTOP-14 1
-circuit
 echo

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,6 +30,9 @@ func (s State) String() string {
 	return [...]string{"closed", "open", "half-open"}[s]
 }
 
+// label is the state as it appears in log lines, in capitals so it stands out.
+func (s State) label() string { return strings.ToUpper(s.String()) }
+
 // BreakerConfig is everything about a Breaker that is tuned from outside.
 type BreakerConfig struct {
 	FailureThreshold int           // consecutive failures that open the circuit
@@ -42,9 +46,9 @@ type BreakerConfig struct {
 // A nil *Breaker lets every call through, so "no breaker" needs no special case.
 type Breaker struct {
 	cfg       BreakerConfig
-	isFailure func(error) bool     // which errors count; the rest count as success
-	onChange  func(from, to State) // called with the lock held; must not call back in
-	now       func() time.Time     // replaced in tests
+	isFailure func(error) bool                 // which errors count; the rest count as success
+	logf      func(format string, args ...any) // narrates what the breaker does and why
+	now       func() time.Time                 // replaced in tests
 
 	mu       sync.Mutex
 	state    State
@@ -53,11 +57,14 @@ type Breaker struct {
 	probing  bool      // a trial call is in flight, while half-open
 }
 
-func NewBreaker(cfg BreakerConfig, isFailure func(error) bool, onChange func(from, to State)) *Breaker {
-	if onChange == nil {
-		onChange = func(State, State) {}
+// NewBreaker makes a closed breaker. logf, typically log.Printf, receives one
+// line for every state change and for every failure or reset that moves the
+// count, each saying why. nil means silent.
+func NewBreaker(cfg BreakerConfig, isFailure func(error) bool, logf func(format string, args ...any)) *Breaker {
+	if logf == nil {
+		logf = func(string, ...any) {}
 	}
-	return &Breaker{cfg: cfg, isFailure: isFailure, onChange: onChange, now: time.Now}
+	return &Breaker{cfg: cfg, isFailure: isFailure, logf: logf, now: time.Now}
 }
 
 func (b *Breaker) State() State {
@@ -90,7 +97,7 @@ func (b *Breaker) before() (trial bool, err error) {
 		if wait := b.cfg.OpenFor - b.now().Sub(b.openedAt); wait > 0 {
 			return false, fmt.Errorf("%w, next trial call in %v", ErrCircuitOpen, wait.Round(time.Millisecond))
 		}
-		b.setState(HalfOpen)
+		b.moveTo(HalfOpen, fmt.Sprintf("%v is up, letting one trial call through to see if inventory is back", b.cfg.OpenFor))
 		fallthrough
 	case HalfOpen:
 		if b.probing {
@@ -115,33 +122,33 @@ func (b *Breaker) after(ctx context.Context, trial bool, err error) {
 
 	switch {
 	case trial && failed:
-		b.trip()
+		b.trip(fmt.Sprintf("trial call failed (%v). Refusing calls for another %v", err, b.cfg.OpenFor))
 	case trial:
 		b.failures = 0
-		b.setState(Closed)
+		b.moveTo(Closed, "trial call succeeded, inventory is back. Calls flow normally again")
 	case b.state != Closed:
 		// A call that started before the circuit opened. It is not the
 		// trial, so it does not decide anything.
 	case failed:
 		b.failures++
 		if b.failures >= b.cfg.FailureThreshold {
-			b.trip()
+			b.trip(fmt.Sprintf("%d inventory failures in a row. Refusing calls for %v", b.failures, b.cfg.OpenFor))
+			return
 		}
-	default:
+		b.logf("inventory failure %d of %d in a row, circuit stays %s", b.failures, b.cfg.FailureThreshold, b.state.label())
+	case b.failures > 0:
+		b.logf("inventory answered, failure count reset (was %d of %d), circuit stays %s", b.failures, b.cfg.FailureThreshold, b.state.label())
 		b.failures = 0
 	}
 }
 
-func (b *Breaker) trip() {
+func (b *Breaker) trip(why string) {
 	b.failures = 0
 	b.openedAt = b.now()
-	b.setState(Open)
+	b.moveTo(Open, why)
 }
 
-func (b *Breaker) setState(s State) {
-	if s != b.state {
-		from := b.state
-		b.state = s
-		b.onChange(from, s)
-	}
+func (b *Breaker) moveTo(s State, why string) {
+	b.logf("circuit %s -> %s: %s", b.state.label(), s.label(), why)
+	b.state = s
 }

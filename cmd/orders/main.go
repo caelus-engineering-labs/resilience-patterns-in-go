@@ -23,15 +23,14 @@ func main() {
 	flag.DurationVar(&breaker.OpenFor, "breaker-open-for", 5*time.Second, "how long an open circuit refuses calls before letting a trial call through")
 	noKeys := flag.Bool("no-idempotency-keys", false, "stop sending Idempotency-Key (unsafe, for the demo)")
 	flag.Parse()
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds) // fine enough to order lines across services
 
 	retry.OnRetry = func(attempt int, err error, wait time.Duration) {
 		log.Printf("attempt %d/%d failed: %v; retrying in %v", attempt, retry.MaxAttempts, err, wait.Round(time.Millisecond))
 	}
 	var cb *orders.Breaker
 	if breaker.FailureThreshold > 0 {
-		cb = orders.NewBreaker(breaker, orders.IsInventoryFailure, func(from, to orders.State) {
-			log.Printf("inventory circuit %s -> %s", from, to)
-		})
+		cb = orders.NewBreaker(breaker, orders.IsInventoryFailure, log.Printf)
 	}
 	srv := &orders.Server{
 		Inventory: &orders.InventoryClient{

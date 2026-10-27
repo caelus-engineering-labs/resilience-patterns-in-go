@@ -23,10 +23,14 @@ type Order struct {
 //
 //	GET  /healthz   always 200, does not touch inventory; shows the circuit
 //	                state and how many bulkhead slots are in use
-//	POST /orders    {"sku": "...", "qty": n}
+//	POST /orders    {"sku": "...", "qty": n}; rate limited per X-Client-ID
 type Server struct {
 	Inventory *InventoryClient
-	nextID    atomic.Int64
+
+	// Limiter guards POST /orders, per client. nil means no limit.
+	Limiter Limiter
+
+	nextID atomic.Int64
 }
 
 func (s *Server) Routes() http.Handler {
@@ -42,7 +46,11 @@ func (s *Server) Routes() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "inventory_circuit": circuit, "inventory_in_flight": inFlight})
 	})
-	mux.HandleFunc("POST /orders", s.placeOrder)
+	var orders http.Handler = http.HandlerFunc(s.placeOrder)
+	if s.Limiter != nil {
+		orders = RateLimit(s.Limiter, log.Printf, orders)
+	}
+	mux.Handle("POST /orders", orders)
 	return mux
 }
 

@@ -24,7 +24,8 @@ Each pattern builds on the one before it.
 | `01-timeout-pattern` | A deadline on every call to inventory |
 | `02-retry-pattern` | Retries with exponential backoff and jitter, made safe by idempotency keys |
 | `03-circuit-breaker` | Stop calling inventory for a while once it keeps failing |
-| `04-bulk-head` | Cap how many calls to inventory can be in flight at once (**this branch**) |
+| `04-bulk-head` | Cap how many calls to inventory can be in flight at once |
+| `05-rate-limiter` | Limit how often each client may place orders, with five strategies to choose from (**this branch**) |
 
 ## Layout
 
@@ -37,14 +38,18 @@ Each pattern builds on the one before it.
 | [internal/orders/retry.go](internal/orders/retry.go) | `RetryPolicy` and `Retryable`: the retry pattern itself |
 | [internal/orders/breaker.go](internal/orders/breaker.go) | `Breaker`: the circuit breaker, about 150 lines with comments |
 | [internal/orders/bulkhead.go](internal/orders/bulkhead.go) | `Bulkhead`: a buffered channel used as a semaphore, about 60 lines |
+| [internal/orders/ratelimit.go](internal/orders/ratelimit.go) | `Limiter` interface, `NewLimiter`, and the `RateLimit` middleware that answers 429 and logs every decision |
+| [internal/orders/ratelimit_strategies.go](internal/orders/ratelimit_strategies.go) | The five strategies, 40 to 65 lines each with comments |
 | [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
-| [demo.sh](demo.sh) | Limits inventory to 4 workers, then sends a burst of 20 orders through orders with and without a bulkhead, and summarises each burst |
+| [demo.sh](demo.sh) | `./demo.sh <strategy>` or `./demo.sh all`: sends five traffic shapes at orders and shows every rate limit decision |
 
 ## Run it
 
 ```sh
-./demo.sh
+./demo.sh                  # token-bucket
+./demo.sh fixed-window     # or sliding-log, sliding-window, token-bucket, leaky-bucket
+./demo.sh all              # all five, one after another
 go test -race ./...
 ```
 
@@ -65,7 +70,7 @@ when inventory restarts.
 
 | Request | Responses |
 |---|---|
-| `POST /orders` `{"sku","qty"}` | `201` order, `400` bad input, `404` unknown SKU, `409` out of stock, `502` inventory failed, `503` circuit open or bulkhead full (inventory not called), `504` inventory too slow |
+| `POST /orders` `{"sku","qty"}`, optional `X-Client-ID` header | `201` order, `429` rate limited (with `Retry-After`), `400` bad input, `404` unknown SKU, `409` out of stock, `502` inventory failed, `503` circuit open or bulkhead full (inventory not called), `504` inventory too slow |
 | `GET /healthz` | `200` `{"status":"ok","inventory_circuit":"closed","inventory_in_flight":"2 of 10"}`. The circuit can also be `open`, `half-open` or `disabled`; in flight is `no limit` without a bulkhead |
 
 **inventory**
@@ -463,7 +468,7 @@ longer. Without a bulkhead, orders has no way to stop sending.
 
 ### What the demo shows
 
-`./demo.sh` gives inventory 4 workers at 100 ms per request, which is 40
+The demo on `04-bulk-head` gives inventory 4 workers at 100 ms per request, which is 40
 requests a second. It then sends a burst of 20 orders at once through a
 copy of orders without a bulkhead (:8091), and then through one with
 `-bulkhead-max 4 -bulkhead-wait 250ms` (:8090). Both have the same 300 ms
@@ -506,13 +511,135 @@ is everything around that limit:
   instances of orders and a 4-slot bulkhead, inventory can still get 12
   calls at once, so size it with the number of instances in mind.
 
+## The rate limiter pattern
+
+The patterns so far protect orders from inventory. A rate limiter protects
+orders, and everything behind it, from its own callers. Each client may
+place at most N orders per window. Anything over that is refused with
+`429 Too Many Requests` and a `Retry-After` header, before it costs any
+work. Limits are per client: the `X-Client-ID` header (think API key), or
+the caller's IP address without one. That way a noisy client cannot use up
+everyone else's allowance.
+
+```sh
+go run ./cmd/orders -rate-strategy token-bucket -rate-limit 10 -rate-window 1s   # the defaults
+go run ./cmd/orders -rate-strategy none                                          # no limit
+curl -H 'X-Client-ID: alice' -d '{"sku":"PHONE-X","qty":1}' localhost:8090/orders
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-rate-strategy` | `token-bucket` | `fixed-window`, `sliding-log`, `sliding-window`, `token-bucket`, `leaky-bucket`, or `none` |
+| `-rate-limit` | `10` | Requests allowed per client... |
+| `-rate-window` | `1s` | ...per this long |
+
+### Five strategies, one setting
+
+All five take the same "N per window" setting. They differ in what "per
+window" means, which shows up in how they treat a burst, and a burst that
+straddles the edge of a window:
+
+| Strategy | How it decides | Memory per client | Burst of 8 (limit 5/s) | 5 + 5 across a window edge, 200ms apart |
+|---|---|---|---|---|
+| `fixed-window` | Count per clock-aligned window (12:00:00-12:00:01, ...). The count resets at each edge | 1 counter | 5 allowed, 3 refused | **all 10 allowed** |
+| `sliding-log` | Keep the time of every request; allow one if fewer than N in the last window | up to N timestamps | 5, 3 | 5: exact |
+| `sliding-window` | Last window's count weighted by how much of it still overlaps, plus this window's count | 2 counters | 5, 3 | 5: nearly as good as the log |
+| `token-bucket` | Bucket of N tokens, refilled at N per window. Each request takes one | 1 number, 1 time | 5, 3 | 6: 200ms refills 1 token |
+| `leaky-bucket` | Requests queue in a bucket of N and leave at one every window/N. Delays instead of refusing | 1 time | 5 **delayed** 0, 200, ..., 800ms; 3 refused | 6: 200ms drains 1 |
+
+Which to choose:
+
+- **`token-bucket`** is the usual answer for APIs. It allows short bursts up
+  to N but holds the average to the rate, and it is cheap.
+- **`fixed-window`** is the simplest, and fine when the double-burst at the
+  edges does not matter.
+- **`sliding-log`** is exact, at the cost of storing timestamps. Good for
+  small limits, such as "5 login attempts per minute".
+- **`sliding-window`** is the practical middle: smooth like the log, cheap
+  like the fixed window.
+- **`leaky-bucket`** *shapes* traffic rather than policing it. Callers wait
+  instead of being refused, and what comes out is perfectly even. Use it
+  in front of something that needs a steady pace, not to answer users.
+
+### Reading the log
+
+Every decision is one line in the orders log: the strategy, the client,
+the verdict, and the limiter's state in words. The demo prints the lines
+after each scenario, in time order. Here is the window edge, the scenario
+that tells the strategies apart:
+
+```
+21:31:19.904  [fixed-window]   alice    ALLOWED   5 of 5 used in window 21:31:19.000-21:31:20.000
+21:31:20.119  [fixed-window]   alice    ALLOWED   1 of 5 used in window 21:31:20.000-21:31:21.000   <- new window, count reset
+...
+21:31:20.120  [fixed-window]   alice    ALLOWED   5 of 5 used in window 21:31:20.000-21:31:21.000   <- 10 in 216ms
+
+21:31:32.897  [sliding-log]    alice    ALLOWED   5 of 5 in the last 1s
+21:31:33.118  [sliding-log]    alice    REJECTED  5 of 5 in the last 1s, oldest at 21:31:32.894 -> 429, retry in 776ms
+
+21:31:46.119  [sliding-window] alice    REJECTED  estimate 4.4 of 5 (last window 5 x 88% + this window 0) -> 429, retry in 81ms
+
+[token-bucket]   alice    ALLOWED   0.5 of 5 tokens left
+[token-bucket]   alice    REJECTED  0.5 of 5 tokens left, refilling at 5 per second -> 429, retry in 100ms
+
+[leaky-bucket]   alice    DELAYED   held 776ms: 4 ahead of it, one leaves every 200ms
+[leaky-bucket]   alice    REJECTED  bucket full: 5 of 5 queued, one leaves every 200ms -> 429, retry in 176ms
+```
+
+### The demo
+
+`./demo.sh <strategy>` runs orders with a limit of 5 per second per client,
+then:
+
+1. **A burst of 8 at once.** 5 allowed, 3 refused. With `leaky-bucket`,
+   the 5 are spread out 200 ms apart instead.
+2. **A steady 4 per second.** Under the limit: every strategy allows all of
+   them.
+3. **The window edge.** 5 requests at 0.85 s into a second, 5 more 200 ms
+   later. Only `fixed-window` allows all 10.
+4. **Fairness.** bob sends 10 at once while alice sends 1. bob gets 5,
+   and alice gets hers, because her allowance is her own.
+5. **Retry-After.** alice gets a 429, waits as long as `Retry-After` says,
+   and her retry is allowed.
+
+`./demo.sh all` runs the five strategies back to back, which takes about
+a minute and a half.
+
+### The decisions that matter
+
+1. **At the front door.** The limiter runs before anything else in
+   `POST /orders`, so a refused request costs a map lookup, not an
+   inventory call. `/healthz` is never limited.
+2. **Per client, not global.** A global limit lets one client starve all
+   the others. Per-client limits give each its own allowance.
+3. **Say when to come back.** `Retry-After` is in whole seconds, as HTTP
+   requires, rounded up. The body and the log give the exact time. A
+   client that honours it wastes no requests, and the retry pattern from
+   `02-retry-pattern` already treats `429` as worth retrying.
+4. **One setting for every strategy.** Changing strategy is a flag, with
+   no retuning. Under the same "5 per second", their differences come from
+   the strategy alone.
+
+### Kept simple on purpose
+
+- **In memory, per process.** Each orders instance counts on its own, so
+  3 instances let a client through at 3 times the limit. Shared limits
+  keep their counters in a store such as Redis.
+- **State is never cleaned up.** Each client's state stays in a map
+  forever. A long-running service would evict clients idle for longer
+  than a window.
+- **One limit for everyone.** Real APIs often have tiers (free, paid),
+  per-endpoint limits, and the `RateLimit-*` headers that tell clients how
+  much allowance they have left before they hit the limit.
+
 ## What is still missing
 
 1. ~~No timeout.~~ Done in `01-timeout-pattern`.
 2. ~~One attempt.~~ Done in `02-retry-pattern`.
 3. ~~No memory of failure.~~ Done in `03-circuit-breaker`.
-4. ~~No limit on concurrency.~~ Done in this branch.
+4. ~~No limit on concurrency.~~ Done in `04-bulk-head`.
 5. **No fallback.** The only answer when inventory fails is `502` or `504`.
+6. ~~No limit on callers.~~ Done in this branch.
 
 These choices from the baseline still hold:
 

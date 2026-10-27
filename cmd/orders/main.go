@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/caelus-engineering-labs/resilience-patterns-in-go/internal/orders"
@@ -24,6 +25,10 @@ func main() {
 	var bulkhead orders.BulkheadConfig
 	flag.IntVar(&bulkhead.MaxConcurrent, "bulkhead-max", 10, "inventory calls allowed in flight at once (0 = no limit)")
 	flag.DurationVar(&bulkhead.MaxWait, "bulkhead-wait", 100*time.Millisecond, "how long a call waits for a free slot before it is refused (0 = refuse at once)")
+	var rate orders.RateLimitConfig
+	flag.StringVar(&rate.Strategy, "rate-strategy", "token-bucket", "per-client rate limit on POST /orders: "+strings.Join(orders.Strategies, ", ")+", or none")
+	flag.IntVar(&rate.Limit, "rate-limit", 10, "requests allowed per client...")
+	flag.DurationVar(&rate.Window, "rate-window", time.Second, "...per this long")
 	noKeys := flag.Bool("no-idempotency-keys", false, "stop sending Idempotency-Key (unsafe, for the demo)")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds) // fine enough to order lines across services
@@ -39,7 +44,15 @@ func main() {
 	if bulkhead.MaxConcurrent > 0 {
 		bh = orders.NewBulkhead(bulkhead)
 	}
+	var limiter orders.Limiter
+	if rate.Strategy != "none" {
+		var err error
+		if limiter, err = orders.NewLimiter(rate); err != nil {
+			log.Fatal(err)
+		}
+	}
 	srv := &orders.Server{
+		Limiter: limiter,
 		Inventory: &orders.InventoryClient{
 			BaseURL:                *inventoryURL,
 			HTTP:                   &http.Client{}, // no Client.Timeout: the per-attempt context deadline does the job
@@ -54,6 +67,9 @@ func main() {
 		*addr, *inventoryURL, *timeout, retry.MaxAttempts, retry.BaseDelay, retry.MaxDelay, !*noKeys)
 	if cb != nil {
 		log.Printf("circuit breaker: opens after %d failures in a row, stays open %v", breaker.FailureThreshold, breaker.OpenFor)
+	}
+	if limiter != nil {
+		log.Printf("rate limit: %s, %d requests per %v per client", rate.Strategy, rate.Limit, rate.Window)
 	}
 	if bh != nil {
 		log.Printf("bulkhead: at most %d inventory calls in flight, waiting up to %v for a slot", bulkhead.MaxConcurrent, bulkhead.MaxWait)

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Retry budget demo. Runs inventory plus two copies of orders, the same in
-# every way except that one has a retry budget of 10% (:8090) and one does not
-# (:8091). Both retry up to 4 attempts per call. Then inventory fails a little,
-# fails completely, and is overloaded, and the demo counts how many calls each
-# copy made to inventory for the same orders.
+# Adaptive concurrency demo. Inventory starts with 4 workers at 100ms a request
+# (40 a second), and halfway through each run gets 8 (80 a second). Orders
+# arrive at 80 a second for 6 seconds, through three copies of orders that
+# differ only in their bulkhead: fixed at 40 (too big), fixed at 4 (right at
+# first, too small later), and adaptive, finding its own size between 1 and 40.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -24,52 +24,61 @@ run() {
   "$@" 2> >(awk -v n="$name" '{ t = $2; sub(/^[0-9\/]+ [0-9:.]+ /, ""); printf "%s\t      %-18s| %s\n", t, n, $0; fflush() }' >> "$log") &
   pids+=($!)
 }
-# Breaker, fallback and bulkhead out of the way: this demo is about retries alone.
-common=(-inventory http://localhost:9001 -timeout 300ms -attempts 4 -bulkhead-max 0
+# No load shedding in inventory, a lenient breaker, no fallback: this demo is
+# about orders finding inventory's capacity on its own.
+common=(-inventory http://localhost:9001 -timeout 300ms -bulkhead-wait 100ms
         -breaker-failures 100000 -fallback=false -rate-strategy none)
 run inventory           bin/inventory -addr :9001
-run orders              bin/orders -addr :8090 "${common[@]}" -retry-budget-ratio 0.1
-run "orders (no budget)" bin/orders -addr :8091 "${common[@]}" -retry-budget-ratio 0
+run "orders (adaptive)" bin/orders -addr :8090 "${common[@]}" -bulkhead-max 40 -bulkhead-adaptive -bulkhead-target 150ms
+run "orders (fixed 40)" bin/orders -addr :8091 "${common[@]}" -bulkhead-max 40
+run "orders (fixed 4)"  bin/orders -addr :8092 "${common[@]}" -bulkhead-max 4
 sleep 1
 
 seen=$(wc -l < "$log")
 grab_logs() { sleep 0.3; logs=$(tail -n +"$((seen + 1))" "$log" | sort -s -t $'\t' -k1,1 | cut -f2-); seen=$(wc -l < "$log"); }
-admin() { curl -s -o /dev/null -X PUT -d "$2" "http://localhost:9001/admin/$1"; grab_logs; }
+workers() { curl -s -o /dev/null -X PUT -d "{\"latency\":\"100ms\",\"workers\":$1}" http://localhost:9001/admin/faults; }
 header() { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; }
 
-# load <port> [loadgen flags]: orders through one copy, then how many calls reached inventory
+# load <port>: 80 orders a second for 6 seconds; inventory doubles at 3s
 load() {
-  local port=$1; shift
-  [[ $port == 8090 ]] && echo "  orders WITH a 10% retry budget:" || echo "  orders WITHOUT a retry budget:"
-  bin/loadgen -url "http://localhost:$port/orders" -totals "$@" | sed '/^$/d'
+  local port=$1 doubler sampler=""
+  workers 4; grab_logs
+  (sleep 3; workers 8) & doubler=$!
+  if [[ $port == 8090 ]]; then
+    # Sample the adaptive limit every half second while the load runs.
+    (for i in $(seq 1 12); do
+       sleep 0.5
+       curl -s localhost:8090/healthz | sed -E 's/.*"inventory_in_flight":"[0-9]+ of ([0-9]+)".*/\1/'
+     done > bin/limits) & sampler=$!
+  fi
+  bin/loadgen -url "http://localhost:$port/orders" -rate 80 -for 6s | sed '1{/^$/d;}'
+  wait $doubler ${sampler:+"$sampler"}
   grab_logs
-  awk '/inventory .*POST \/reservations/ { calls++ } /retry budget: no retry/ { refused++ }
-       END { printf "      => %d calls reached inventory%s\n", calls, refused ? sprintf(", %d retries refused by the budget", refused) : "" }' <<<"$logs"
-  grep -m1 'retry budget: no retry' <<<"$logs" || true
+  if [[ -n $sampler ]]; then
+    echo
+    echo "  the adaptive limit, every half second (inventory doubled at 3s):"
+    awk '{ printf "    %4.1fs  %2d  ", NR / 2, $1; for (i = 0; i < $1; i++) printf "#"; print (NR == 6 ? "   <- 4 workers" : NR == 7 ? "   <- now 8 workers" : "") }' bin/limits
+    echo "  from its log:"
+    grep -m2 'adaptive limit .*over the' <<<"$logs" || true
+    grep -m2 -E 'adaptive limit (7|8|9) -> .*in use' <<<"$logs" || true
+  fi
+  sleep 2
 }
 
-header "1. Inventory fails 1 call in 20 (5%): 40 orders a second for 3 seconds" \
-  "Ordinary bad luck. Each failure is retried and the order goes through. The budget" \
-  "earns 4 retries a second here and only about 2 are needed, so it never gets in the way."
-admin faults '{"fail_rate":0.05}'
-load 8091 -rate 40 -for 3s
-load 8090 -rate 40 -for 3s
+header "1. A fixed bulkhead of 40: too big" \
+  "40 calls in flight for room to work on 4 means a queue of 36 in inventory. The ones" \
+  "at the back wait past the 300ms timeout. Doubling inventory helps, but not enough."
+load 8091
 
-header "2. Inventory fails every call: the same 40 orders a second" \
-  "Retrying cannot help, but without a budget every order still makes 4 attempts:" \
-  "4 times the load, on a service that is already failing. That is a retry storm." \
-  "With the budget, the saved-up retries go first, then orders stop retrying."
-admin faults '{"fail_rate":1}'
-load 8091 -rate 40 -for 3s
-load 8090 -rate 40 -for 3s
+header "2. A fixed bulkhead of 4: right, until inventory doubles" \
+  "Exactly 4 calls at a time, so none queue and none time out. The rest are refused at" \
+  "once. But when inventory doubles to 8 workers, orders still sends only 4 at a time:" \
+  "half the new capacity is wasted, and orders refuses work inventory could do."
+load 8092
 
-header "3. Overloaded, as in 09-load-shedding: 80 orders a second, room for 40, shedding on" \
-  "A shed request is worth retrying, a moment later. But each retry is one more request" \
-  "for inventory to refuse. With the budget, there are far fewer of them, and about as" \
-  "many orders go through: inventory's capacity is the limit either way."
-admin faults '{"latency":"100ms","workers":4}'
-admin shedding '{"max_queue":4,"max_queue_low":0}'
-load 8091 -rate 80 -for 4s
-sleep 2
-load 8090 -rate 80 -for 4s
+header "3. An adaptive bulkhead, between 1 and 40" \
+  "It starts at 40, sees calls slow down past the 150ms target, and backs off fast" \
+  "(x0.9 per slow call) to about 5. Fast calls at full use nudge it up (+1/limit each)." \
+  "When inventory doubles, calls get fast again and the limit climbs to about 8-10."
+load 8090
 echo

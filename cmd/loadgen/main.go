@@ -1,6 +1,7 @@
 // Command loadgen sends orders at a steady rate for a while, then prints
-// what happened to them second by second: how many were confirmed, shed or
-// timed out, and how long they took.
+// what happened to them second by second: how many were confirmed, refused
+// (503: shed by inventory, or refused by orders' own bulkhead or breaker),
+// late (504) or failed (502), and how long they took.
 //
 //	go run ./cmd/loadgen -rate 80 -for 4s
 //	go run ./cmd/loadgen -rate 80 -for 4s -low 0.5   # half of them X-Priority: low
@@ -95,7 +96,7 @@ func report(priority string, all []result, totalsOnly bool) {
 	if totalsOnly {
 		first = ""
 	}
-	fmt.Printf("    %-6s  %5s  %9s  %9s  %9s  %10s  %6s  %s\n", first, "sent", "confirmed", "shed 503", "late 504", "failed 502", "other", "median time")
+	fmt.Printf("    %-6s  %5s  %9s  %11s  %9s  %10s  %6s  %s\n", first, "sent", "confirmed", "refused 503", "late 504", "failed 502", "other", "median time")
 	last := 0
 	for _, r := range rs {
 		last = max(last, r.second)
@@ -126,7 +127,7 @@ func report(priority string, all []result, totalsOnly bool) {
 			return
 		}
 		slices.Sort(times)
-		fmt.Printf("    %-6s  %5d  %9d  %9d  %9d  %10d  %6d  %.2fs\n", label, n, ok, shed, late, failed, other, times[len(times)/2].Seconds())
+		fmt.Printf("    %-6s  %5d  %9d  %11d  %9d  %10d  %6d  %.2fs\n", label, n, ok, shed, late, failed, other, times[len(times)/2].Seconds())
 	}
 	for s := 1; s <= last && !totalsOnly; s++ {
 		row(fmt.Sprint(s), func(r result) bool { return r.second == s })

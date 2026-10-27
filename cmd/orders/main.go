@@ -30,6 +30,9 @@ func main() {
 	var bulkhead orders.BulkheadConfig
 	flag.IntVar(&bulkhead.MaxConcurrent, "bulkhead-max", 10, "inventory calls allowed in flight at once (0 = no limit)")
 	flag.DurationVar(&bulkhead.MaxWait, "bulkhead-wait", 100*time.Millisecond, "how long a call waits for a free slot before it is refused (0 = refuse at once)")
+	adaptive := flag.Bool("bulkhead-adaptive", false, "let the bulkhead find its own size between -bulkhead-min and -bulkhead-max (AIMD)")
+	adaptiveMin := flag.Int("bulkhead-min", 1, "adaptive bulkhead: smallest limit")
+	adaptiveTarget := flag.Duration("bulkhead-target", 200*time.Millisecond, "adaptive bulkhead: a call slower than this counts as congestion")
 	var rate orders.RateLimitConfig
 	flag.StringVar(&rate.Strategy, "rate-strategy", "token-bucket", "per-client rate limit on POST /orders: "+strings.Join(orders.Strategies, ", ")+", or none")
 	flag.IntVar(&rate.Limit, "rate-limit", 10, "requests allowed per client...")
@@ -59,8 +62,12 @@ func main() {
 	if breaker.FailureThreshold > 0 {
 		cb = orders.NewBreaker(breaker, orders.IsInventoryFailure, log.Printf)
 	}
-	var bh *orders.Bulkhead
-	if bulkhead.MaxConcurrent > 0 {
+	var bh orders.ConcurrencyLimit // stays a nil interface when off
+	switch {
+	case bulkhead.MaxConcurrent > 0 && *adaptive:
+		bh = orders.NewAdaptiveBulkhead(orders.AdaptiveConfig{Min: *adaptiveMin, Max: bulkhead.MaxConcurrent,
+			Target: *adaptiveTarget, MaxWait: bulkhead.MaxWait}, log.Printf)
+	case bulkhead.MaxConcurrent > 0:
 		bh = orders.NewBulkhead(bulkhead)
 	}
 	var limiter orders.Limiter
@@ -104,7 +111,11 @@ func main() {
 	if limiter != nil {
 		log.Printf("rate limit: %s, %d requests per %v per client", rate.Strategy, rate.Limit, rate.Window)
 	}
-	if bh != nil {
+	switch {
+	case bh != nil && *adaptive:
+		log.Printf("bulkhead: adaptive, %d to %d inventory calls in flight, starting at %d; a call over %v counts as congestion",
+			*adaptiveMin, bulkhead.MaxConcurrent, bulkhead.MaxConcurrent, *adaptiveTarget)
+	case bh != nil:
 		log.Printf("bulkhead: at most %d inventory calls in flight, waiting up to %v for a slot", bulkhead.MaxConcurrent, bulkhead.MaxWait)
 	}
 	log.Fatal(http.ListenAndServe(*addr, srv.Routes()))

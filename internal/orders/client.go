@@ -105,8 +105,9 @@ type InventoryClient struct {
 	// Breaker guards each attempt. nil means no breaker.
 	Breaker *Breaker
 
-	// Bulkhead caps attempts in flight at once. nil means no cap.
-	Bulkhead *Bulkhead
+	// Bulkhead caps attempts in flight at once: a fixed *Bulkhead or an
+	// *AdaptiveBulkhead. nil means no cap.
+	Bulkhead ConcurrencyLimit
 
 	// Hedge sends another copy of a slow attempt. The zero value is off.
 	Hedge HedgeConfig
@@ -155,14 +156,17 @@ func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Res
 func (c *InventoryClient) ReserveWithKey(ctx context.Context, key, sku string, qty int) (Reservation, error) {
 	attempt := func(ctx context.Context) (Reservation, error) {
 		var res Reservation
-		err := c.Bulkhead.Do(ctx, func() error {
+		call := func() error {
 			return c.Breaker.Do(ctx, func() error {
 				var err error
 				res, err = c.reserveOnce(ctx, key, sku, qty)
 				return err
 			})
-		})
-		return res, err
+		}
+		if c.Bulkhead == nil {
+			return res, call()
+		}
+		return res, c.Bulkhead.Do(ctx, call)
 	}
 	what := fmt.Sprintf("%s x%d", sku, qty)
 	var res Reservation

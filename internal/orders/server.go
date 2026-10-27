@@ -58,7 +58,7 @@ func (s *Server) Routes() http.Handler {
 		}
 		inFlight := "no limit"
 		if b := s.Inventory.Bulkhead; b != nil {
-			inFlight = fmt.Sprintf("%d of %d", b.InFlight(), b.cfg.MaxConcurrent)
+			inFlight = fmt.Sprintf("%d of %d", b.InFlight(), b.Capacity())
 		}
 		budget := "no budget"
 		if b := s.Inventory.Retry.Budget; b != nil {

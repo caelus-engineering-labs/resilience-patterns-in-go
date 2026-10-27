@@ -30,7 +30,8 @@ Each pattern builds on the one before it.
 | `07-hedged-requests` | Send another copy of a slow call and take the first answer |
 | `08-deadline-propagation` | A time budget per order, shared with inventory so it can refuse or stop work nobody will wait for |
 | `09-load-shedding` | Inventory refuses work it has no room for, background work first, instead of letting a queue grow |
-| `10-retry-budget` | Cap retries across all calls at about 10% of traffic, so retrying never multiplies the load (**this branch**) |
+| `10-retry-budget` | Cap retries across all calls at about 10% of traffic, so retrying never multiplies the load |
+| `11-adaptive-concurrency` | Let the bulkhead find its own size, and follow inventory's capacity as it changes (**this branch**) |
 
 ## Layout
 
@@ -44,6 +45,7 @@ Each pattern builds on the one before it.
 | [internal/orders/budget.go](internal/orders/budget.go) | `RetryBudget`: retries as a share of calls, shared by all of them |
 | [internal/orders/breaker.go](internal/orders/breaker.go) | `Breaker`: the circuit breaker, about 150 lines with comments |
 | [internal/orders/bulkhead.go](internal/orders/bulkhead.go) | `Bulkhead`: a buffered channel used as a semaphore, about 60 lines |
+| [internal/orders/adaptive.go](internal/orders/adaptive.go) | `AdaptiveBulkhead`: a bulkhead that sizes itself with AIMD, and the `ConcurrencyLimit` interface both kinds satisfy |
 | [internal/orders/ratelimit.go](internal/orders/ratelimit.go) | `Limiter` interface, `NewLimiter`, and the `RateLimit` middleware that answers 429 and logs every decision |
 | [internal/orders/ratelimit_strategies.go](internal/orders/ratelimit_strategies.go) | The five strategies, 40 to 65 lines each with comments |
 | [internal/orders/hedge.go](internal/orders/hedge.go) | Hedging: another copy of a slow attempt, first answer wins, about 90 lines with comments |
@@ -52,7 +54,7 @@ Each pattern builds on the one before it.
 | [internal/inventory/shedding.go](internal/inventory/shedding.go) | Inventory's load shedder and its admin endpoint |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
 | [cmd/loadgen](cmd/loadgen/main.go) | Sends orders at a steady rate and reports, second by second, how many were confirmed, shed or late |
-| [demo.sh](demo.sh) | Sends the same orders through orders with and without a retry budget while inventory fails a little, fails completely, and is overloaded, and counts the calls |
+| [demo.sh](demo.sh) | Doubles inventory's capacity halfway through a heavy load, and compares a fixed bulkhead of 40, a fixed one of 4, and an adaptive one |
 
 ## Run it
 
@@ -522,9 +524,9 @@ is everything around that limit:
   A service that calls several dependencies gives each its own, which is
   where the name really earns its keep: a slow payments service can then
   use up the payments slots, but never the inventory ones.
-- **A fixed size.** Adaptive concurrency limits, which grow and shrink the
-  limit from observed latency, find the right size automatically. They are
-  also much harder to reason about.
+- **A fixed size.** An adaptive limit, which grows and shrinks from
+  observed latency, finds the right size by itself: see
+  `11-adaptive-concurrency`.
 - **Per process.** Each orders instance has its own slots. With 3
   instances of orders and a 4-slot bulkhead, inventory can still get 12
   calls at once, so size it with the number of instances in mind.
@@ -1097,7 +1099,7 @@ curl localhost:8090/healthz                                                     
 
 ### What the demo shows
 
-`./demo.sh` runs two copies of orders that differ only in the budget, both
+The demo on `10-retry-budget` runs two copies of orders that differ only in the budget, both
 retrying up to 4 attempts, and counts how many calls reach inventory for
 the same orders:
 
@@ -1126,6 +1128,105 @@ orders | retry budget: no retry for PAPERCLIP x1, 0.6 of 10 left (earning 10% of
   load too, but it does not draw on the budget here. gRPC's retry policy
   and Finagle both count hedges and retries against the same budget.
 
+## The adaptive concurrency limit pattern
+
+The bulkhead from `04-bulk-head` has a fixed size, and its advice was "size
+it to the dependency". But the dependency's capacity is not a constant.
+Instances are added and removed, a slow query gets fixed, a neighbour on
+the same host gets noisy. Too big a bulkhead lets a queue build in
+inventory, and calls time out in it. Too small, and orders turns away work
+that inventory could do. No fixed number stays right for long.
+
+An adaptive bulkhead finds its size, and keeps finding it, with **AIMD**,
+the rule TCP uses for its congestion window:
+
+- **Additive increase.** Each fast, successful call adds `1/limit`, about
+  +1 for every limit's worth of calls. This only happens while at least
+  half the limit is in use, so the limit does not creep up while idle.
+- **Multiplicative decrease.** Each sign of congestion multiplies the limit
+  by 0.9. The signs are a timeout, a shed answer (`09-load-shedding`), or a
+  call slower than the latency target.
+
+So the limit keeps probing upwards, and backs off sharply as soon as
+inventory shows strain. It settles just around what inventory can serve
+without queueing, and follows it when that changes.
+
+```sh
+go run ./cmd/orders -bulkhead-adaptive -bulkhead-min 1 -bulkhead-max 40 -bulkhead-target 150ms
+curl localhost:8090/healthz   # "inventory_in_flight":"3 of 9": 9 is the current limit
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-bulkhead-adaptive` | `false` | Let the bulkhead size itself. Without it, `-bulkhead-max` is a fixed size, as before |
+| `-bulkhead-min` | `1` | The smallest the limit may go |
+| `-bulkhead-max` | `10` | The largest the limit may go, and where it starts |
+| `-bulkhead-target` | `200ms` | A successful call slower than this counts as congestion |
+
+### The decisions that matter
+
+1. **Latency is the early warning.** Timeouts and shed answers come once
+   things are already bad. A call that is merely slower than usual means a
+   queue is starting to form, so the limit backs off before anything
+   fails. Set the target a little above the dependency's normal latency.
+2. **Down fast, up slowly.** Backing off by 10% per slow call, and growing
+   by 1 per limit's worth of calls, means a few bad calls pull the limit
+   down sharply, and it takes many good ones to bring it back. Overshooting
+   costs timeouts; undershooting only costs a little throughput.
+3. **Only real signals count.** A caller who leaves or runs out of time says
+   nothing about inventory, so the limit does not move. A business answer
+   (out of stock) is a healthy, fast response, so it can count as one.
+4. **One interface, two kinds.** `InventoryClient.Bulkhead` takes a
+   `ConcurrencyLimit`, which the fixed `Bulkhead` and the
+   `AdaptiveBulkhead` both satisfy. A refusal is `ErrBulkheadFull` either
+   way, so everything downstream (the `503`, no retry, no breaker count)
+   is unchanged.
+
+### What the demo shows
+
+`./demo.sh` gives inventory 4 workers at 100 ms per request (40 a second),
+and doubles it to 8 workers 3 seconds into each run. Orders arrive at 80 a
+second for 6 seconds, through three copies of orders that differ only in
+their bulkhead. The best anyone could do is about 3 x 40 + 3 x 80 = 360:
+
+| Bulkhead | Confirmed | Refused at once | Timed out | What went wrong |
+|---|---|---|---|---|
+| fixed 40 | 266 | 0 | 214 | Too big: a queue of 36 in inventory, and nearly everything timed out until inventory doubled |
+| fixed 4 | 240 | 240 | 0 | Right at first, then too small: still 40 a second after inventory could do 80 |
+| adaptive, 1 to 40 | **338** | 139 | 3 | Nothing much: it found 5, then 10 |
+
+The demo samples the adaptive limit every half second:
+
+```
+   0.5s   9  #########
+   1.0s   6  ######
+   1.5s   5  #####
+   3.0s   6  ######   <- 4 workers
+   3.5s   9  #########   <- now 8 workers
+   4.0s  10  ##########
+   6.0s   9  #########
+```
+
+and its log says why it moves:
+
+```
+adaptive limit 40 -> 36: a call took 154ms, over the 150ms target
+adaptive limit 7 -> 8: calls are fast (101ms) and the limit is in use
+```
+
+### Kept simple on purpose
+
+- **AIMD, the simplest adaptive rule.** Netflix's `concurrency-limits`
+  library offers gentler ones, such as Vegas and Gradient, which compare
+  current latency with the lowest seen recently instead of a fixed target.
+  Then no target needs to be configured at all.
+- **The target is configured.** It has to be set from inventory's normal
+  latency. If inventory gets permanently slower, the limit will sit at its
+  minimum until someone raises the target.
+- **One limit per orders process.** As with the fixed bulkhead, several
+  instances of orders each find their own limit. Together they still add
+  up to about the right total, because each one sees the same congestion.
+
 ## What is done, and what is left
 
 1. ~~No timeout.~~ Done in `01-timeout-pattern`.
@@ -1137,10 +1238,8 @@ orders | retry budget: no retry for PAPERCLIP x1, 0.6 of 10 left (earning 10% of
 7. ~~No answer to slow outliers.~~ Done in `07-hedged-requests`.
 8. ~~No overall time limit.~~ Done in `08-deadline-propagation`.
 9. ~~No defence inside inventory.~~ Done in `09-load-shedding`.
-10. ~~Retries that multiply the load.~~ Done in this branch.
-
-Patterns not covered here, which would fit the same setup: adaptive
-concurrency limits.
+10. ~~Retries that multiply the load.~~ Done in `10-retry-budget`.
+11. ~~A bulkhead size that is only right some of the time.~~ Done in this branch.
 
 These choices from the baseline still hold:
 

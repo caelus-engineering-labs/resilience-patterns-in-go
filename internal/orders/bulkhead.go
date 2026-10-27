@@ -36,6 +36,9 @@ func NewBulkhead(cfg BulkheadConfig) *Bulkhead {
 // InFlight reports how many slots are taken right now.
 func (b *Bulkhead) InFlight() int { return len(b.slots) }
 
+// Capacity is the number of slots, which never changes.
+func (b *Bulkhead) Capacity() int { return cap(b.slots) }
+
 // Do runs op once it has a slot. If none frees up within MaxWait it returns
 // ErrBulkheadFull without running op. If the caller leaves while waiting, it
 // returns ctx.Err().

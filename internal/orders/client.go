@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // Business answers from inventory. These are not failures of the call itself,
@@ -17,6 +18,10 @@ var (
 	ErrUnknownSKU = errors.New("unknown sku")
 	ErrOutOfStock = errors.New("out of stock")
 )
+
+// ErrTimeout means inventory did not answer within InventoryClient.Timeout.
+// The outcome is unknown: the work may or may not have happened.
+var ErrTimeout = errors.New("inventory timed out")
 
 // UpstreamError means inventory answered, but not with anything useful.
 type UpstreamError struct {
@@ -39,14 +44,39 @@ type Reservation struct {
 // InventoryClient is the one place orders talks to inventory. Every
 // resilience pattern in this repo will be added here, around Reserve.
 //
-// This baseline is deliberately naive: one attempt, no timeout of its own,
-// no protection from a downstream that is slow or down.
+// Patterns so far: a timeout on every call.
+// Still missing: retries. One transient failure still fails the order.
 type InventoryClient struct {
 	BaseURL string
 	HTTP    *http.Client
+
+	// Timeout bounds one call to inventory end to end: connecting, sending,
+	// waiting for the answer and reading the body. 0 means wait forever.
+	Timeout time.Duration
 }
 
+// Reserve holds qty units of sku, or gives up after c.Timeout.
 func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Reservation, error) {
+	return c.reserveOnce(ctx, sku, qty)
+}
+
+// reserveOnce makes one call under its own deadline. WithTimeoutCause tags
+// that deadline with ErrTimeout, so when the context ends we can tell our
+// own timeout apart from the caller hanging up or the caller's own deadline.
+func (c *InventoryClient) reserveOnce(ctx context.Context, sku string, qty int) (Reservation, error) {
+	if c.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, c.Timeout, ErrTimeout)
+		defer cancel()
+	}
+	res, err := c.call(ctx, sku, qty)
+	if err != nil && errors.Is(context.Cause(ctx), ErrTimeout) {
+		return Reservation{}, fmt.Errorf("no answer within %v: %w", c.Timeout, ErrTimeout)
+	}
+	return res, err
+}
+
+func (c *InventoryClient) call(ctx context.Context, sku string, qty int) (Reservation, error) {
 	body, _ := json.Marshal(map[string]any{"sku": sku, "qty": qty})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/reservations", bytes.NewReader(body))
 	if err != nil {

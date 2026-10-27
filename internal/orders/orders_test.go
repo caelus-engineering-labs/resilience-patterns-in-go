@@ -1,11 +1,14 @@
 package orders
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/caelus-engineering-labs/resilience-patterns-in-go/internal/inventory"
 )
@@ -68,5 +71,44 @@ func TestInventoryDownBecomes502(t *testing.T) {
 	defer ord.Close()
 	if code, _ := placeOrder(t, ord.URL, `{"sku":"A","qty":1}`); code != 502 {
 		t.Fatalf("got %d, want 502", code)
+	}
+}
+
+func TestSlowInventoryTimesOutWith504(t *testing.T) {
+	store := inventory.NewStore(map[string]int{"A": 3})
+	faults := inventory.NewFaults(inventory.FaultConfig{Latency: time.Minute})
+	inv := httptest.NewServer((&inventory.Server{Store: store, Faults: faults}).Routes())
+	defer inv.Close()
+	ord := httptest.NewServer((&Server{Inventory: &InventoryClient{BaseURL: inv.URL, HTTP: inv.Client(), Timeout: 50 * time.Millisecond}}).Routes())
+	defer ord.Close()
+
+	start := time.Now()
+	code, body := placeOrder(t, ord.URL, `{"sku":"A","qty":1}`)
+	if took := time.Since(start); code != 504 || took > time.Second {
+		t.Fatalf("got %d %v after %v, want a quick 504", code, body, took)
+	}
+	if n, _ := store.Stock("A"); n != 3 {
+		t.Fatalf("stock %d, want 3: the timed-out call must not have reserved", n)
+	}
+
+	faults.Set(inventory.FaultConfig{}) // fast again: the same client succeeds
+	if code, body := placeOrder(t, ord.URL, `{"sku":"A","qty":1}`); code != 201 {
+		t.Fatalf("got %d %v after recovery, want 201", code, body)
+	}
+}
+
+// When the caller's own deadline is the one that ran out, that is not our
+// timeout, and it must not be reported as ErrTimeout.
+func TestCallerDeadlineIsNotOurTimeout(t *testing.T) {
+	faults := inventory.NewFaults(inventory.FaultConfig{Latency: time.Minute})
+	inv := httptest.NewServer((&inventory.Server{Store: inventory.NewStore(nil), Faults: faults}).Routes())
+	defer inv.Close()
+	client := &InventoryClient{BaseURL: inv.URL, HTTP: inv.Client(), Timeout: time.Minute}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_, err := client.Reserve(ctx, "A", 1)
+	if err == nil || errors.Is(err, ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want the caller's deadline, not ErrTimeout", err)
 	}
 }

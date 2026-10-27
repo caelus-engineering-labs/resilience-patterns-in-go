@@ -56,6 +56,9 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err)
 	case errors.Is(err, ErrOutOfStock):
 		writeError(w, http.StatusConflict, err)
+	case errors.Is(err, ErrTimeout):
+		log.Printf("order %s x%d timed out after %v: %v", req.SKU, req.Qty, took, err)
+		writeError(w, http.StatusGatewayTimeout, err)
 	case err != nil:
 		log.Printf("order %s x%d failed after %v: %v", req.SKU, req.Qty, took, err)
 		writeError(w, http.StatusBadGateway, fmt.Errorf("inventory unavailable: %w", err))

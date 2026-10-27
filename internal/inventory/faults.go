@@ -30,6 +30,13 @@ type FaultConfig struct {
 	// queue until a worker is free. 0 means no limit. With a limit, latency
 	// grows with load, the way a real service with a fixed pool behaves.
 	Workers int
+
+	// SlowRate is the probability (0..1) that a request is one of the slow
+	// ones and takes SlowLatency more. Real services look like this: most
+	// requests are quick, a few are far slower (a GC pause, a cold cache, a
+	// noisy neighbour). That long tail is what hedged requests are for.
+	SlowRate    float64
+	SlowLatency time.Duration
 }
 
 // faultJSON is the wire form: durations as Go strings such as "250ms".
@@ -39,10 +46,13 @@ type faultJSON struct {
 	FailRate      float64 `json:"fail_rate"`
 	FailAfterRate float64 `json:"fail_after_rate"`
 	Workers       int     `json:"workers"`
+	SlowRate      float64 `json:"slow_rate"`
+	SlowLatency   string  `json:"slow_latency"`
 }
 
 func (c FaultConfig) MarshalJSON() ([]byte, error) {
-	return json.Marshal(faultJSON{c.Latency.String(), c.Jitter.String(), c.FailRate, c.FailAfterRate, c.Workers})
+	return json.Marshal(faultJSON{c.Latency.String(), c.Jitter.String(), c.FailRate, c.FailAfterRate, c.Workers,
+		c.SlowRate, c.SlowLatency.String()})
 }
 
 func (c *FaultConfig) UnmarshalJSON(b []byte) error {
@@ -65,10 +75,18 @@ func (c *FaultConfig) UnmarshalJSON(b []byte) error {
 	if j.FailRate < 0 || j.FailRate > 1 || j.FailAfterRate < 0 || j.FailAfterRate > 1 {
 		return errors.New("fail_rate and fail_after_rate must be between 0 and 1")
 	}
+	if j.SlowLatency != "" {
+		if out.SlowLatency, err = time.ParseDuration(j.SlowLatency); err != nil {
+			return err
+		}
+	}
 	if j.Workers < 0 {
 		return errors.New("workers must be 0 (no limit) or more")
 	}
-	out.FailRate, out.FailAfterRate, out.Workers = j.FailRate, j.FailAfterRate, j.Workers
+	if j.SlowRate < 0 || j.SlowRate > 1 {
+		return errors.New("slow_rate must be between 0 and 1")
+	}
+	out.FailRate, out.FailAfterRate, out.Workers, out.SlowRate = j.FailRate, j.FailAfterRate, j.Workers, j.SlowRate
 	*c = out
 	return nil
 }
@@ -131,6 +149,9 @@ func (f *Faults) Inject(ctx context.Context) error {
 	delay := cfg.Latency
 	if cfg.Jitter > 0 {
 		delay += rand.N(cfg.Jitter)
+	}
+	if cfg.SlowRate > 0 && rand.Float64() < cfg.SlowRate {
+		delay += cfg.SlowLatency
 	}
 	if delay > 0 {
 		t := time.NewTimer(delay)

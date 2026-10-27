@@ -125,8 +125,8 @@ func (s *Server) putFaults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Faults.Set(cfg)
-	log.Printf("faults now latency=%v jitter=%v fail_rate=%.2f fail_after_rate=%.2f workers=%d",
-		cfg.Latency, cfg.Jitter, cfg.FailRate, cfg.FailAfterRate, cfg.Workers)
+	log.Printf("faults now latency=%v jitter=%v fail_rate=%.2f fail_after_rate=%.2f workers=%d slow_rate=%.2f slow_latency=%v",
+		cfg.Latency, cfg.Jitter, cfg.FailRate, cfg.FailAfterRate, cfg.Workers, cfg.SlowRate, cfg.SlowLatency)
 	writeJSON(w, http.StatusOK, cfg)
 }
 

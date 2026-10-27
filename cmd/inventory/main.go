@@ -18,6 +18,8 @@ func main() {
 	flag.Float64Var(&cfg.FailRate, "fail-rate", 0, "probability (0..1) of a 503")
 	flag.Float64Var(&cfg.FailAfterRate, "fail-after-rate", 0, "probability (0..1) of doing the work, then a 503")
 	flag.IntVar(&cfg.Workers, "workers", 0, "requests worked on at once, the rest queue (0 = no limit)")
+	flag.Float64Var(&cfg.SlowRate, "slow-rate", 0, "probability (0..1) that a request is a slow one")
+	flag.DurationVar(&cfg.SlowLatency, "slow-latency", 0, "how much longer a slow request takes")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds) // fine enough to order lines across services
 

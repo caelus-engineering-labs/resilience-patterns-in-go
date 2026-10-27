@@ -46,9 +46,10 @@ type Reservation struct {
 // InventoryClient is the one place orders talks to inventory. Every
 // resilience pattern in this repo will be added here, around Reserve.
 //
-// Patterns so far, from the inside out, for every attempt: a timeout, a
-// circuit breaker and a bulkhead; around all attempts, retries with backoff
-// made safe by idempotency keys.
+// Patterns so far, from the inside out, for every copy of an attempt: a
+// timeout, a circuit breaker and a bulkhead; for every attempt, hedging (a
+// second copy if the first is slow); around all attempts, retries with
+// backoff. Idempotency keys make the retries and the hedges safe.
 // When all of that still ends without an answer, the fallback in fallback.go
 // takes over from the caller's side.
 type InventoryClient struct {
@@ -66,6 +67,12 @@ type InventoryClient struct {
 
 	// Bulkhead caps attempts in flight at once. nil means no cap.
 	Bulkhead *Bulkhead
+
+	// Hedge sends another copy of a slow attempt. The zero value is off.
+	Hedge HedgeConfig
+
+	// Logf, if set, narrates hedging. nil is silent.
+	Logf func(format string, args ...any)
 
 	// DisableIdempotencyKeys stops sending the Idempotency-Key header. A
 	// retry can then reserve the same stock twice. It exists only so the
@@ -87,10 +94,11 @@ func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Res
 	return c.ReserveWithKey(ctx, c.NewKey(), sku, qty)
 }
 
-// ReserveWithKey holds qty units of sku. Each attempt first needs a Bulkhead
-// slot, then goes through the Breaker, and gets its own Timeout. Transient
-// failures, timeouts included, are retried. A full bulkhead or an open
-// circuit is not: retrying would only add to the problem.
+// ReserveWithKey holds qty units of sku. Each attempt may be hedged: if it
+// is slow, another copy is sent and the first answer wins. Each copy first
+// needs a Bulkhead slot, then goes through the Breaker, and gets its own
+// Timeout. Transient failures, timeouts included, are retried. A full
+// bulkhead or an open circuit is not: retrying would only add to the problem.
 //
 // The bulkhead sits outside the breaker so that a call it refuses never
 // reaches the breaker. A refusal says nothing about inventory's health, so
@@ -100,15 +108,23 @@ func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Res
 // fallback reconciler does, is just another retry: inventory reserves at most
 // once per key, even if an earlier attempt that seemed to fail did the work.
 func (c *InventoryClient) ReserveWithKey(ctx context.Context, key, sku string, qty int) (Reservation, error) {
-	var res Reservation
-	err := c.Retry.Do(ctx, func() error {
-		return c.Bulkhead.Do(ctx, func() error {
+	attempt := func(ctx context.Context) (Reservation, error) {
+		var res Reservation
+		err := c.Bulkhead.Do(ctx, func() error {
 			return c.Breaker.Do(ctx, func() error {
 				var err error
 				res, err = c.reserveOnce(ctx, key, sku, qty)
 				return err
 			})
 		})
+		return res, err
+	}
+	what := fmt.Sprintf("%s x%d", sku, qty)
+	var res Reservation
+	err := c.Retry.Do(ctx, func() error {
+		var err error
+		res, err = c.hedged(ctx, what, attempt)
+		return err
 	})
 	return res, err
 }

@@ -26,7 +26,8 @@ Each pattern builds on the one before it.
 | `03-circuit-breaker` | Stop calling inventory for a while once it keeps failing |
 | `04-bulk-head` | Cap how many calls to inventory can be in flight at once |
 | `05-rate-limiter` | Limit how often each client may place orders, with five strategies to choose from |
-| `06-fallback` | Accept orders as pending while inventory is unavailable, and reserve them later (**this branch**) |
+| `06-fallback` | Accept orders as pending while inventory is unavailable, and reserve them later |
+| `07-hedged-requests` | Send another copy of a slow call and take the first answer (**this branch**) |
 
 ## Layout
 
@@ -41,10 +42,11 @@ Each pattern builds on the one before it.
 | [internal/orders/bulkhead.go](internal/orders/bulkhead.go) | `Bulkhead`: a buffered channel used as a semaphore, about 60 lines |
 | [internal/orders/ratelimit.go](internal/orders/ratelimit.go) | `Limiter` interface, `NewLimiter`, and the `RateLimit` middleware that answers 429 and logs every decision |
 | [internal/orders/ratelimit_strategies.go](internal/orders/ratelimit_strategies.go) | The five strategies, 40 to 65 lines each with comments |
+| [internal/orders/hedge.go](internal/orders/hedge.go) | Hedging: another copy of a slow attempt, first answer wins, about 90 lines with comments |
 | [internal/orders/fallback.go](internal/orders/fallback.go) | The fallback: an in-memory order book, the pending queue and the reconciler |
 | [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses, and falls back to pending |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
-| [demo.sh](demo.sh) | Takes inventory down and brings it back, with and without the fallback, and follows the pending orders to their final status |
+| [demo.sh](demo.sh) | Gives inventory a slow tail, then sends 20 orders through orders with and without hedging and compares their latency and the calls they cost |
 
 ## Run it
 
@@ -89,7 +91,7 @@ routes keep working however broken the service is.
 
 ## Breaking inventory
 
-Startup flags set the initial faults: `-latency 20ms -jitter 10ms -fail-rate 0 -fail-after-rate 0 -workers 0`.
+Startup flags set the initial faults: `-latency 20ms -jitter 10ms -fail-rate 0 -fail-after-rate 0 -workers 0 -slow-rate 0 -slow-latency 0`.
 Change them while it runs:
 
 ```sh
@@ -97,6 +99,7 @@ curl -X PUT -d '{"fail_rate":0.5}'                 localhost:9001/admin/faults  
 curl -X PUT -d '{"fail_after_rate":0.5}'           localhost:9001/admin/faults  # half do the work, then get a 503
 curl -X PUT -d '{"latency":"2s","jitter":"1s"}'    localhost:9001/admin/faults  # slow
 curl -X PUT -d '{"latency":"100ms","workers":4}'   localhost:9001/admin/faults  # 4 at a time, the rest queue
+curl -X PUT -d '{"slow_rate":0.2,"slow_latency":"1s"}' localhost:9001/admin/faults  # 1 in 5 takes a second longer
 curl -X PUT -d '{}'                                localhost:9001/admin/faults  # healthy again
 ```
 
@@ -108,6 +111,11 @@ connection looks like to the caller. The caller cannot tell the two apart.
 number of threads or database connections. Requests beyond the pool wait in
 a queue, so latency grows with load. A caller that gives up while queued
 leaves the queue.
+
+`slow_rate` and `slow_latency` give inventory a long tail: most requests are
+quick, and a few, picked at random, are far slower. Real services look like
+this, because of garbage collection pauses, cold caches or a busy neighbour
+on the same host.
 
 `PUT` replaces the whole config, so any field you leave out goes back to zero.
 Stopping the inventory process is the "down" case: orders gets connection
@@ -708,7 +716,7 @@ order ord-5 PENDING -> FAILED: inventory did not come back within 10s
 
 ### What the demo shows
 
-`./demo.sh` runs orders with the fallback on :8090 (reconciling every 1s,
+The demo on `06-fallback` runs orders with the fallback on :8090 (reconciling every 1s,
 giving up after 10s), and a copy with `-fallback=false` on :8091:
 
 | Step | Inventory | Without the fallback | With it |
@@ -735,17 +743,124 @@ status.
   order stands. A real system would notify them by email or webhook when it
   settles.
 
+## The hedged requests pattern
+
+Timeouts and retries deal with calls that *fail*. Some calls do not fail:
+they are just slow, now and then. With the demo's inventory, 4 requests in
+5 take 25 ms and 1 in 5 takes a second. A timeout would cut the slow ones
+off and turn them into failures. A retry would then wait for that timeout
+first. Hedging does neither. If the first copy has not answered after a
+short delay, it sends a second copy and takes whichever answers first.
+
+```
+copy 1 ──────────────────────────── (slow: 1s) ──── cancelled
+          100ms │ no answer yet
+copy 2          └── 25ms ── answer ──> order confirmed in about 130ms
+```
+
+```sh
+go run ./cmd/orders -hedge-after 100ms -hedge-max 1   # a second copy after 100ms
+go run ./cmd/orders -hedge-after 0                    # no hedging: the default
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-hedge-after` | `0` (off) | Send another copy of a call with no answer after this long |
+| `-hedge-max` | `1` | Extra copies at most. A further copy goes out every `-hedge-after` while none has answered |
+
+### The decisions that matter
+
+1. **Hedge late, not early.** Set `-hedge-after` near the dependency's
+   usual p95. Then only the slowest few percent of calls are ever
+   hedged, and the extra load is a few percent too. Hedging at the median
+   would double half of all calls.
+2. **Same key, so a hedge is safe on a write.** Both copies carry the
+   order's idempotency key. If both reach inventory, the second gets the
+   first one's reservation back. `TestHedgeOfAWriteReservesOnce` checks
+   the worst case: the slow copy *had* reserved the stock before it got
+   stuck. Without idempotency keys, hedging a `POST` would be a bug.
+3. **The loser is cancelled.** When one copy answers, the others' context
+   is cancelled. Inventory sees the caller leave and stops working
+   (`abandoned after 921ms, caller hung up`). The breaker counts a
+   cancelled copy neither as a success nor as a failure.
+4. **Each copy pays its way.** Every copy goes through the bulkhead, the
+   breaker and its own timeout. A hedge cannot get round the limits the
+   other patterns set.
+5. **A quick failure is not hedged.** If the first copy fails before
+   `-hedge-after`, that goes straight back to the retry loop. Hedging is
+   for slowness only. If one copy fails while another is still running,
+   orders waits for the other.
+6. **Hedging sits inside the retry loop.** To the retry loop, a hedged
+   attempt is one attempt. If every copy fails, the retry loop decides
+   what happens next, as before.
+
+### Reading the log
+
+```
+order  9  201   1.03s  #####################  <- hedged, copy 1 of 2 won
+          orders     | hedge: PHONE-X x1 no answer after 101ms, sending copy 2
+          orders     | hedge: PHONE-X x1 copy 1 of 2 answered first, 1.024s after the first was sent; cancelling the rest
+          inventory  | POST /reservations -> abandoned after 921ms, caller hung up
+order 13  201   0.13s  ###  <- hedged, copy 2 of 2 won
+          orders     | hedge: PHONE-X x1 no answer after 101ms, sending copy 2
+          orders     | hedge: PHONE-X x1 copy 2 of 2 answered first, 131ms after the first was sent; cancelling the rest
+          inventory  | POST /reservations -> abandoned after 131ms, caller hung up
+```
+
+Order 13 is hedging working: the first copy was slow, the second was not,
+and the order took 131 ms instead of a second. Order 9 is hedging being
+unlucky: both copies were slow, so the first one won after all.
+
+### What the demo shows
+
+`./demo.sh` gives inventory a long tail (`slow_rate 0.2`,
+`slow_latency 1s`, with a 2s timeout so nothing times out), then sends 20
+orders one at a time through orders without hedging (:8091) and with
+`-hedge-after 100ms -hedge-max 2` (:8090). Each order gets a latency bar,
+and each burst a summary. A typical run:
+
+```
+without hedging  => 3 of 20 orders took over 0.5s | median 0.03s, p95 1.03s, slowest 1.03s
+                    20 inventory calls for 20 orders
+with hedging     => 0 of 20 orders took over 0.5s | median 0.03s, p95 0.13s, slowest 0.14s
+                    23 inventory calls for 20 orders (3 of them hedged)
+```
+
+The demo allows 2 extra copies so that each run shows the effect: with
+only one, an order is still slow whenever both copies are (1 time in 25),
+and 20 orders is too few to average that out. Over 100 orders with one
+extra copy, 19 were hedged, 17 of those hedges won, and 2 orders were slow,
+against about 20 without hedging. The cost was 119 inventory calls instead
+of 100.
+
+The last step makes inventory slow for *every* request (300 ms each).
+Hedging cannot help: every copy is as slow as the first, so each order
+takes just as long and costs 3 calls instead of 1. Hedging trims a tail.
+It does not fix a slow service.
+
+### Kept simple on purpose
+
+- **A fixed delay.** Production hedging usually learns the delay, for
+  example by tracking the dependency's p95 over the last minute. That keeps
+  hedges rare whatever the dependency's normal speed is.
+- **No hedging budget.** Nothing stops hedging from adding load when
+  everything is slow, as the last demo step shows. A budget, such as "at
+  most 5% extra calls", would switch hedging off on its own in that case.
+- **Copies go to the same place.** With several inventory instances behind
+  a load balancer, the second copy usually lands on a different, and
+  probably not slow, instance. That is where hedging helps most.
+
 ## What is done, and what is left
 
 1. ~~No timeout.~~ Done in `01-timeout-pattern`.
 2. ~~One attempt.~~ Done in `02-retry-pattern`.
 3. ~~No memory of failure.~~ Done in `03-circuit-breaker`.
 4. ~~No limit on concurrency.~~ Done in `04-bulk-head`.
-5. ~~No fallback.~~ Done in this branch.
+5. ~~No fallback.~~ Done in `06-fallback`.
 6. ~~No limit on callers.~~ Done in `05-rate-limiter`.
+7. ~~No answer to slow outliers.~~ Done in this branch.
 
-Patterns not covered here, each of which would fit the same setup: hedged
-requests (send a second copy when the first is slow), deadline propagation
+Patterns not covered here, each of which would fit the same setup: deadline propagation
 (tell inventory how long orders will wait, and cap the total time across
 retries), retry budgets, load shedding inside inventory, and adaptive
 concurrency limits.

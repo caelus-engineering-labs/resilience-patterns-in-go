@@ -30,6 +30,9 @@ func main() {
 	flag.StringVar(&rate.Strategy, "rate-strategy", "token-bucket", "per-client rate limit on POST /orders: "+strings.Join(orders.Strategies, ", ")+", or none")
 	flag.IntVar(&rate.Limit, "rate-limit", 10, "requests allowed per client...")
 	flag.DurationVar(&rate.Window, "rate-window", time.Second, "...per this long")
+	var hedge orders.HedgeConfig
+	flag.DurationVar(&hedge.After, "hedge-after", 0, "send another copy of an inventory call with no answer after this long (0 = no hedging)")
+	flag.IntVar(&hedge.Max, "hedge-max", 1, "extra copies of a call at most")
 	var fallback orders.FallbackConfig
 	flag.BoolVar(&fallback.Enabled, "fallback", true, "accept orders as pending while inventory is unavailable, and reserve them later")
 	flag.IntVar(&fallback.MaxPending, "pending-max", 100, "pending orders held at once; beyond this, 503")
@@ -67,6 +70,8 @@ func main() {
 			Retry:                  retry,
 			Breaker:                cb,
 			Bulkhead:               bh,
+			Hedge:                  hedge,
+			Logf:                   log.Printf,
 			DisableIdempotencyKeys: *noKeys,
 		},
 	}
@@ -74,6 +79,9 @@ func main() {
 		*addr, *inventoryURL, *timeout, retry.MaxAttempts, retry.BaseDelay, retry.MaxDelay, !*noKeys)
 	if cb != nil {
 		log.Printf("circuit breaker: opens after %d failures in a row, stays open %v", breaker.FailureThreshold, breaker.OpenFor)
+	}
+	if hedge.After > 0 {
+		log.Printf("hedging: another copy after %v without an answer, at most %d extra", hedge.After, hedge.Max)
 	}
 	if fallback.Enabled {
 		go srv.Reconcile(context.Background())

@@ -9,25 +9,34 @@ import (
 	"time"
 )
 
-// ErrInjected is the failure the fault injector produces on purpose.
-var ErrInjected = errors.New("injected failure")
+// Failures the fault injector produces on purpose.
+var (
+	ErrInjected     = errors.New("injected failure")
+	ErrResponseLost = errors.New("injected failure after the work was done")
+)
 
 // FaultConfig describes how badly the service should behave.
 type FaultConfig struct {
 	Latency  time.Duration // added to every request
 	Jitter   time.Duration // random extra latency, up to this much
-	FailRate float64       // probability (0..1) of answering 503
+	FailRate float64       // probability (0..1) of answering 503 without doing the work
+
+	// FailAfterRate is the probability (0..1) of doing the work and then
+	// answering 503 anyway. To the caller it looks like any other failure,
+	// which is the trap: retrying it repeats work that already happened.
+	FailAfterRate float64
 }
 
 // faultJSON is the wire form: durations as Go strings such as "250ms".
 type faultJSON struct {
-	Latency  string  `json:"latency"`
-	Jitter   string  `json:"jitter"`
-	FailRate float64 `json:"fail_rate"`
+	Latency       string  `json:"latency"`
+	Jitter        string  `json:"jitter"`
+	FailRate      float64 `json:"fail_rate"`
+	FailAfterRate float64 `json:"fail_after_rate"`
 }
 
 func (c FaultConfig) MarshalJSON() ([]byte, error) {
-	return json.Marshal(faultJSON{c.Latency.String(), c.Jitter.String(), c.FailRate})
+	return json.Marshal(faultJSON{c.Latency.String(), c.Jitter.String(), c.FailRate, c.FailAfterRate})
 }
 
 func (c *FaultConfig) UnmarshalJSON(b []byte) error {
@@ -47,10 +56,10 @@ func (c *FaultConfig) UnmarshalJSON(b []byte) error {
 			return err
 		}
 	}
-	if j.FailRate < 0 || j.FailRate > 1 {
-		return errors.New("fail_rate must be between 0 and 1")
+	if j.FailRate < 0 || j.FailRate > 1 || j.FailAfterRate < 0 || j.FailAfterRate > 1 {
+		return errors.New("fail_rate and fail_after_rate must be between 0 and 1")
 	}
-	out.FailRate = j.FailRate
+	out.FailRate, out.FailAfterRate = j.FailRate, j.FailAfterRate
 	*c = out
 	return nil
 }
@@ -97,4 +106,11 @@ func (f *Faults) Inject(ctx context.Context) error {
 		return ErrInjected
 	}
 	return nil
+}
+
+// LoseResponse reports whether this request's response should be thrown away
+// and replaced with a 503 after the handler has done its work.
+func (f *Faults) LoseResponse() bool {
+	rate := f.Get().FailAfterRate
+	return rate > 0 && rand.Float64() < rate
 }

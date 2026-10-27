@@ -20,7 +20,7 @@ func TestReserveNeverOversells(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := s.Reserve("A", 1); err == nil {
+			if _, _, err := s.Reserve("", "A", 1); err == nil {
 				mu.Lock()
 				ok++
 				mu.Unlock()
@@ -35,10 +35,10 @@ func TestReserveNeverOversells(t *testing.T) {
 
 func TestReserveErrors(t *testing.T) {
 	s := NewStore(map[string]int{"A": 1})
-	if _, err := s.Reserve("NOPE", 1); !errors.Is(err, ErrUnknownSKU) {
+	if _, _, err := s.Reserve("", "NOPE", 1); !errors.Is(err, ErrUnknownSKU) {
 		t.Errorf("unknown sku: got %v", err)
 	}
-	if _, err := s.Reserve("A", 2); !errors.Is(err, ErrInsufficientStock) {
+	if _, _, err := s.Reserve("", "A", 2); !errors.Is(err, ErrInsufficientStock) {
 		t.Errorf("too many: got %v", err)
 	}
 }
@@ -105,5 +105,55 @@ func TestAbandonedPostStopsServerSide(t *testing.T) {
 	ts.Close()
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("handler kept running for %v after the caller left", took)
+	}
+}
+
+func TestReserveIsIdempotentPerKey(t *testing.T) {
+	s := NewStore(map[string]int{"A": 10})
+	first, replayed, err := s.Reserve("k1", "A", 3)
+	if err != nil || replayed {
+		t.Fatalf("first: %v %v", err, replayed)
+	}
+	again, replayed, err := s.Reserve("k1", "A", 3)
+	if err != nil || !replayed || again != first {
+		t.Fatalf("replay: got %+v %v %v, want %+v replayed", again, replayed, err, first)
+	}
+	if n, _ := s.Stock("A"); n != 7 {
+		t.Fatalf("stock %d, want 7: a replay must not take stock", n)
+	}
+	if _, _, err := s.Reserve("k1", "A", 4); !errors.Is(err, ErrKeyReused) {
+		t.Fatalf("same key, different request: got %v", err)
+	}
+}
+
+// fail_after_rate does the reservation and still answers 503. Without a key
+// every retry reserves again; with one, the retry gets the original back.
+func TestFailAfterDoesTheWork(t *testing.T) {
+	store := NewStore(map[string]int{"A": 10})
+	srv := &Server{Store: store, Faults: NewFaults(FaultConfig{FailAfterRate: 1})}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	post := func(key string) int {
+		req, _ := http.NewRequest("POST", ts.URL+"/reservations", strings.NewReader(`{"sku":"A","qty":1}`))
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for _, key := range []string{"", "", "k", "k", "k"} {
+		if code := post(key); code != 503 {
+			t.Fatalf("got %d, want 503", code)
+		}
+	}
+	// two keyless calls took 2, three calls with the same key took 1
+	if n, _ := store.Stock("A"); n != 7 {
+		t.Fatalf("stock %d, want 7", n)
 	}
 }

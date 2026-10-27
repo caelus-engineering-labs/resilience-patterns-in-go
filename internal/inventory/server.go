@@ -14,7 +14,7 @@ import (
 //
 //	GET  /healthz          always 200, never faulted
 //	GET  /stock/{sku}      units left
-//	POST /reservations     {"sku": "...", "qty": n}
+//	POST /reservations     {"sku": "...", "qty": n}, optional Idempotency-Key header
 //	GET  /admin/faults     current fault config
 //	PUT  /admin/faults     replace it, e.g. {"latency": "2s", "fail_rate": 0.5}
 type Server struct {
@@ -53,9 +53,21 @@ func (s *Server) faulty(next http.HandlerFunc) http.Handler {
 			}
 			return // the caller hung up, nobody is listening
 		}
+		if s.Faults.LoseResponse() {
+			next(discardWriter{http.Header{}}, r)                         // the work happens...
+			writeError(w, http.StatusServiceUnavailable, ErrResponseLost) // ...but the caller never hears
+			return
+		}
 		next(w, r)
 	})
 }
+
+// discardWriter is a ResponseWriter that throws everything away.
+type discardWriter struct{ h http.Header }
+
+func (d discardWriter) Header() http.Header         { return d.h }
+func (d discardWriter) Write(b []byte) (int, error) { return len(b), nil }
+func (d discardWriter) WriteHeader(int)             {}
 
 func (s *Server) getStock(w http.ResponseWriter, r *http.Request) {
 	sku := r.PathValue("sku")
@@ -76,15 +88,22 @@ func (s *Server) reserve(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New(`want {"sku": "...", "qty": n} with n > 0`))
 		return
 	}
-	res, err := s.Store.Reserve(req.SKU, req.Qty)
+	key := r.Header.Get("Idempotency-Key")
+	res, replayed, err := s.Store.Reserve(key, req.SKU, req.Qty)
 	switch {
 	case errors.Is(err, ErrUnknownSKU):
 		writeError(w, http.StatusNotFound, err)
 	case errors.Is(err, ErrInsufficientStock):
 		writeError(w, http.StatusConflict, err)
+	case errors.Is(err, ErrKeyReused):
+		writeError(w, http.StatusUnprocessableEntity, err)
 	case err != nil:
 		writeError(w, http.StatusInternalServerError, err)
 	default:
+		if replayed {
+			log.Printf("replayed %s for idempotency key %.8s…", res.ID, key)
+			w.Header().Set("Idempotent-Replayed", "true")
+		}
 		writeJSON(w, http.StatusCreated, res)
 	}
 }
@@ -100,7 +119,8 @@ func (s *Server) putFaults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Faults.Set(cfg)
-	log.Printf("faults now latency=%v jitter=%v fail_rate=%.2f", cfg.Latency, cfg.Jitter, cfg.FailRate)
+	log.Printf("faults now latency=%v jitter=%v fail_rate=%.2f fail_after_rate=%.2f",
+		cfg.Latency, cfg.Jitter, cfg.FailRate, cfg.FailAfterRate)
 	writeJSON(w, http.StatusOK, cfg)
 }
 

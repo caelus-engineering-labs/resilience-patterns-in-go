@@ -21,8 +21,8 @@ Each pattern builds on the one before it.
 | Branch | Adds |
 |---|---|
 | `main` | The two services, with no resilience at all |
-| `01-timeout-pattern` | A deadline on every call to inventory (**this branch**) |
-| `02-retry-pattern` | Retries with exponential backoff and jitter, made safe by idempotency keys |
+| `01-timeout-pattern` | A deadline on every call to inventory |
+| `02-retry-pattern` | Retries with exponential backoff and jitter, made safe by idempotency keys (**this branch**) |
 
 ## Layout
 
@@ -31,10 +31,11 @@ Each pattern builds on the one before it.
 | [internal/inventory/store.go](internal/inventory/store.go) | In-memory stock and reservations |
 | [internal/inventory/faults.go](internal/inventory/faults.go) | Fault injector: latency, jitter, failure rate, changeable while running |
 | [internal/inventory/server.go](internal/inventory/server.go) | Inventory HTTP API, admin endpoint, one access-log line per request |
-| [internal/orders/client.go](internal/orders/client.go) | `InventoryClient`, where every resilience pattern is added. The timeout is in `reserveOnce` |
+| [internal/orders/client.go](internal/orders/client.go) | `InventoryClient`, where every resilience pattern is added. The timeout is in `reserveOnce`, the retry loop in `Reserve` |
+| [internal/orders/retry.go](internal/orders/retry.go) | `RetryPolicy` and `Retryable`: the retry pattern itself |
 | [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
-| [demo.sh](demo.sh) | Starts inventory and orders with and without a timeout, makes inventory slow in a few ways, prints one line per order plus what each service logged |
+| [demo.sh](demo.sh) | Starts inventory and two copies of orders (with and without idempotency keys), makes inventory flaky and slow, prints one line per order plus what each service logged |
 
 ## Run it
 
@@ -67,7 +68,7 @@ when inventory restarts.
 
 | Request | Responses |
 |---|---|
-| `POST /reservations` `{"sku","qty"}` | `201` reservation, `400`, `404`, `409`, `503` injected failure |
+| `POST /reservations` `{"sku","qty"}`, optional `Idempotency-Key` header | `201` reservation, `400`, `404`, `409`, `422` key reused for a different request, `503` injected failure |
 | `GET /stock/{sku}` | `200` `{"sku","available"}`, `404` |
 | `GET /admin/faults` | current fault config |
 | `PUT /admin/faults` | replace it |
@@ -78,14 +79,19 @@ routes keep working however broken the service is.
 
 ## Breaking inventory
 
-Startup flags set the initial faults: `-latency 20ms -jitter 10ms -fail-rate 0`.
+Startup flags set the initial faults: `-latency 20ms -jitter 10ms -fail-rate 0 -fail-after-rate 0`.
 Change them while it runs:
 
 ```sh
 curl -X PUT -d '{"fail_rate":0.5}'                 localhost:9001/admin/faults  # half of all calls get a 503
+curl -X PUT -d '{"fail_after_rate":0.5}'           localhost:9001/admin/faults  # half do the work, then get a 503
 curl -X PUT -d '{"latency":"2s","jitter":"1s"}'    localhost:9001/admin/faults  # slow
 curl -X PUT -d '{}'                                localhost:9001/admin/faults  # healthy again
 ```
+
+`fail_rate` fails before any work is done. `fail_after_rate` reserves the
+stock and then answers 503, which is what a lost response or a dropped
+connection looks like to the caller. The caller cannot tell the two apart.
 
 `PUT` replaces the whole config, so any field you leave out goes back to zero.
 Stopping the inventory process is the "down" case: orders gets connection
@@ -135,32 +141,8 @@ The decisions that matter:
    this, a timeout only hides
    the work. Inventory would keep doing it for nobody.
 
-### What the demo shows
-
-`./demo.sh` runs a second copy of orders with `-timeout 0` on :8091 for
-comparison. Each order prints one line (which orders, what was ordered, the
-status, how long it took) followed by what each service logged for it:
-
-```
-== 2. Inventory hangs: every call takes 30s ==
-
-  orders, no timeout      LAPTOP-14 x1  ->  ---   3.00s  still waiting, curl gave up
-      orders (no timeout) | LAPTOP-14 x1 -> caller hung up after 3.003s, nobody to answer
-      inventory           | POST /reservations -> abandoned after 3s, caller hung up
-  orders, 500ms timeout   LAPTOP-14 x1  ->  504   0.51s  inventory timed out: no answer within 500ms
-      inventory           | POST /reservations -> abandoned after 501ms, caller hung up
-      orders              | LAPTOP-14 x1 -> 504 gave up after 502ms: inventory timed out: no answer within 500ms
-  stock of LAPTOP-14: 49 before, 49 after. The abandoned calls reserved nothing.
-```
-
-The four scenarios:
-
-| Scenario | Inventory | Result |
-|---|---|---|
-| 1. Healthy | 20-30 ms | `201`, the timeout changes nothing |
-| 2. Hangs | 30 s | without a timeout: still waiting when curl quits at 3 s. With one: `504` at 500 ms, and inventory stops too |
-| 3. Sometimes slow | 50 ms + up to 700 ms | most orders `201`, the slow ones `504`, and no answer takes much more than 500 ms |
-| 4. Fails fast | `503` at once | `502` at once: a timeout does nothing for errors |
+The demo on `01-timeout-pattern` shows timeouts on their own, next to a copy
+of orders without one. This branch's demo shows them working with retries.
 
 ### A timeout is an unknown outcome
 
@@ -168,7 +150,7 @@ When orders stops waiting, it does not know whether inventory reserved the
 stock. In this lab the injected latency comes *before* the work, so a
 timed-out call never reserves anything. In a real system the work might
 finish a moment after the caller gave up. That matters as soon as you
-retry after a timeout, which is the next branch.
+retry after a timeout, which is what the next section is about.
 
 ### Not covered here
 
@@ -177,13 +159,110 @@ The server-side timeouts on `http.Server` (`ReadHeaderTimeout`,
 *clients*. They are worth setting in production, but this lab is about
 calling a slow dependency, so they are left out.
 
+## The retry pattern
+
+Some failures go away by themselves: a pod restarting, a connection reset,
+a brief overload, one unlucky slow response. Trying again a moment later
+turns those into successes, and the caller never notices.
+
+```sh
+go run ./cmd/orders -timeout 500ms -attempts 4 -backoff 50ms -max-backoff 1s   # the defaults
+```
+
+[`RetryPolicy.Do`](internal/orders/retry.go) is about 30 lines.
+[`Reserve`](internal/orders/client.go) wraps it around `reserveOnce`, so
+**each attempt gets its own timeout**. The decisions that matter:
+
+1. **Only retry what might change.** [`Retryable`](internal/orders/retry.go)
+   retries 429, 502, 503, 504, transport errors and our own `ErrTimeout`.
+   It does not retry `404 unknown sku` or `409 out of stock`, because the
+   same question always gets the same answer. It also does not retry 400,
+   422 or 500: a request that is broken is still broken the second time,
+   and repeating it only adds load.
+2. **Back off exponentially, with jitter.** The wait before try *n* is random
+   in `[0, min(max-backoff, backoff * 2^(n-1)))`. Without the doubling, a
+   struggling service gets hit just as hard while it tries to recover.
+   Without the randomness, every caller that failed at the same moment
+   retries at the same moment too.
+3. **Cap the attempts.** After `-attempts` tries the error is returned as
+   `giving up after 4 attempts: ...`. Orders answers `504` if the last
+   attempt timed out and `502` otherwise.
+4. **Stop when the caller stops.** If the incoming request is cancelled, Do
+   stops at once, even in the middle of a backoff wait. Retrying for someone
+   who has gone away is wasted work. Only the *parent* context is checked
+   for this. An attempt that hit its own timeout leaves the parent alive, so
+   the attempt is retried.
+
+### Timeouts and retries together
+
+A timeout on each attempt turns a stuck call into a failure that can be
+retried. With jitter of 600 ms and a 300 ms timeout, about half of all first
+attempts time out, but the retry usually lands on a fast response:
+
+```
+  orders, with keys   LAPTOP-14 x1  ->  201   0.53s  confirmed as ord-5
+      orders           | attempt 1/4 failed: inventory timed out: no answer within 300ms; retrying in 15ms
+      inventory        | POST /reservations -> abandoned after 302ms, caller hung up
+      inventory        | POST /reservations -> 201 Created (202ms)
+      orders           | LAPTOP-14 x1 -> 201 ord-5 confirmed in 525ms
+```
+
+The price is time. The worst case for one order is now
+`attempts x timeout + all the backoff waits`. With the defaults that is
+4 x 500 ms plus up to 50 + 100 + 200 ms, about 2.35 s. Choose the two
+numbers together, against what your own callers will wait.
+
+### Retries need idempotency
+
+Retrying a `POST` is only safe if repeating it does no harm. Suppose
+inventory reserves the stock and then the response is lost, or arrives after
+our timeout. To orders that is a failure, so it retries, and inventory
+reserves the stock again.
+
+The fix is an **idempotency key**. `Reserve` makes one random key per order
+and sends it as `Idempotency-Key` on every attempt. Inventory remembers which
+reservation each key produced. A repeat of the same key gets the original
+reservation back (`Idempotent-Replayed: true`) and takes no more stock. The
+same key with a different SKU or quantity gets `422`.
+
+The demo runs a second orders on :8091 with `-no-idempotency-keys`. It then
+sets `fail_after_rate` to 0.5 and places 5 orders through each one. A
+typical run (the second number varies from run to run):
+
+```
+== 6. ... WITH idempotency keys ==
+  stock of PHONE-X: 100 before, 95 after, for 5 orders.
+== 7. Same again, WITHOUT idempotency keys ==
+  stock of PHONE-X: 95 before, 81 after, for 5 orders.
+```
+
+With keys, the log shows `replayed res-9 for idempotency key ...` each time a
+retry arrives for a reservation that already exists.
+
+`TestLostResponsesWithAndWithoutKeys` checks the same thing deterministically.
+`TestTimedOutAfterWorkIsReservedOnce` covers the timeout version: two attempts
+reserve the stock and then hang past the timeout, and the order still takes
+exactly one unit.
+
+Keys prevent duplicates. They do not prevent orphans. If every attempt
+loses its response (0.5^4, about 6% of orders in the demo), orders answers
+502 while inventory still holds one reservation for it. Nothing owns that
+stock. Real systems clean this up with reservations that expire, or with a
+compensating "release" call. Both are outside this lab.
+
+### What retries make worse
+
+When inventory is down or stuck, every order now makes 4 calls instead of 1
+and waits for all of them. Across many callers, retries add load to a
+service that is already struggling. A circuit breaker, which stops calling
+for a while once failures pile up, is the usual answer.
+
 ## What is still missing
 
-1. ~~No timeout.~~ Done in this branch.
-2. **One attempt.** A single transient 503 or timeout fails the order, even
-   when a second try would have worked.
+1. ~~No timeout.~~ Done in `01-timeout-pattern`.
+2. ~~One attempt.~~ Done in this branch.
 3. **No memory of failure.** When inventory is down or stuck, every order
-   still makes a call and waits for it to fail or time out.
+   still makes four calls and waits for each to fail or time out.
 4. **No limit on concurrency.** Timeouts cap how long each call can take,
    but not how many slow calls pile up in orders at once.
 5. **No fallback.** The only answer when inventory fails is `502` or `504`.
@@ -193,7 +272,7 @@ These choices from the baseline still hold:
 - **Business errors are separate from failures.** `404` and `409` become
   `ErrUnknownSKU` and `ErrOutOfStock`. Anything else becomes an
   `*UpstreamError`, a transport error or `ErrTimeout`. Only that second
-  group should ever be retried or counted against a circuit breaker.
+  group is retried, and only it should count against a circuit breaker.
 - **Cancellation propagates.** Orders passes `r.Context()` downstream. When a
   caller hangs up or a timeout fires, the inventory handler stops as well.
   The fault injector reads the request body before it sleeps, because Go's

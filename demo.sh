@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Timeout pattern demo. Runs inventory plus two copies of orders, one with a
-# 500ms timeout (:8090) and one without (:8091), makes inventory slow in a few
-# ways, and prints one line per order followed by what each service logged.
+# Retry pattern demo, on top of timeouts. Runs inventory plus two copies of
+# orders, one sending idempotency keys (:8090) and one not (:8091), makes
+# inventory flaky and slow, and prints one line per order followed by what
+# each service logged.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -17,12 +18,12 @@ trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
 # run <name> <command...>: start a service, prefixing its log lines with its name
 run() {
   local name=$1; shift
-  "$@" 2> >(awk -v n="$name" '{ sub(/^[0-9\/]+ [0-9:]+ /, ""); printf "      %-20s| %s\n", n, $0; fflush() }' >> "$log") &
+  "$@" 2> >(awk -v n="$name" '{ sub(/^[0-9\/]+ [0-9:]+ /, ""); printf "      %-17s| %s\n", n, $0; fflush() }' >> "$log") &
   pids+=($!)
 }
-run inventory           bin/inventory -addr :9001
-run "orders"            bin/orders -addr :8090 -inventory http://localhost:9001 -timeout 500ms
-run "orders (no timeout)" bin/orders -addr :8091 -inventory http://localhost:9001 -timeout 0
+run inventory         bin/inventory -addr :9001
+run orders            bin/orders -addr :8090 -inventory http://localhost:9001 -timeout 300ms
+run "orders (no keys)" bin/orders -addr :8091 -inventory http://localhost:9001 -timeout 300ms -no-idempotency-keys
 sleep 1
 
 seen=$(wc -l < "$log")
@@ -33,51 +34,60 @@ faults() { curl -s -o /dev/null -X PUT -d "$1" http://localhost:9001/admin/fault
 stock()  { curl -s http://localhost:9001/stock/"$1" | sed -E 's/.*"available":([0-9]+).*/\1/'; skip_logs; }
 header() { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; echo; }
 
-confirmed=0 gave_up=0 slowest=0
-# order <sku> <qty> [port] [curl max seconds]
+# order <sku> <qty> [port]
 order() {
   local port=${3:-8090} label code t body detail
-  [[ $port == 8090 ]] && label="orders, 500ms timeout" || label="orders, no timeout"
+  [[ $port == 8090 ]] && label="orders, with keys" || label="orders, no keys"
   rm -f bin/body
-  read -r code t < <(curl -s -o bin/body -w '%{http_code} %{time_total}\n' --max-time "${4:-10}" \
+  read -r code t < <(curl -s -o bin/body -w '%{http_code} %{time_total}\n' --max-time 10 \
     -H 'Content-Type: application/json' -d "{\"sku\":\"$1\",\"qty\":$2}" "http://localhost:$port/orders" || true)
   body=$(cat bin/body 2>/dev/null || true)
   case $code in
-    201) detail="confirmed as $(sed -E 's/.*"id":"([^"]*)".*/\1/' <<<"$body")"; confirmed=$((confirmed + 1)) ;;
-    000) detail="still waiting, curl gave up" ;;
+    201) detail="confirmed as $(sed -E 's/.*"id":"([^"]*)".*/\1/' <<<"$body")" ;;
     *)   detail=$(sed -E 's/.*"error":"([^"]*)".*/\1/' <<<"$body") ;;
   esac
-  [[ $code == 504 ]] && gave_up=$((gave_up + 1))
-  slowest=$(awk -v a="$slowest" -v b="$t" 'BEGIN { print (b > a ? b : a) }')
-  printf '  %-22s  %s x%s  ->  %-3s  %5.2fs  %s\n' "$label" "$1" "$2" "${code/000/---}" "$t" "$detail"
+  printf '  %-18s  %s x%s  ->  %-3s  %5.2fs  %s\n' "$label" "$1" "$2" "$code" "$t" "$detail"
   show_logs
 }
 
-header "1. Healthy" \
-  "Inventory answers in 20-30ms, far inside the 500ms timeout. Nothing changes."
-order LAPTOP-14 1
+header "1. Half of all inventory calls fail (503)" \
+  "Retries with backoff hide it: each order keeps trying until one attempt works."
+faults '{"fail_rate":0.5}'
+for _ in 1 2 3 4; do order LAPTOP-14 1; done
 
-header "2. Inventory hangs: every call takes 30s" \
-  "Without a timeout, orders waits as long as inventory does (here, until curl quits at 3s)." \
-  "With one, orders answers 504 at 500ms, and inventory abandons the work as well."
-before=$(stock LAPTOP-14)
-faults '{"latency":"30s"}'
-order LAPTOP-14 1 8091 3
-order LAPTOP-14 1 8090
-faults '{}'
-echo "  stock of LAPTOP-14: $before before, $(stock LAPTOP-14) after. The abandoned calls reserved nothing."
+header "2. Out of stock, while inventory is still flaky" \
+  "409 is an answer, not a failure. A 503 before it is retried; the 409 is not."
+order MONITOR-27 9
 
-header "3. Inventory is sometimes slow: 50ms plus up to 700ms" \
-  "Fast answers get through. Slow ones are cut off at 500ms instead of dragging on."
-faults '{"latency":"50ms","jitter":"700ms"}'
-confirmed=0 gave_up=0 slowest=0
-for _ in 1 2 3 4 5 6 7 8; do order LAPTOP-14 1; done
-printf '  => %d confirmed, %d gave up, slowest answer %.2fs (never much more than the timeout)\n' "$confirmed" "$gave_up" "$slowest"
-
-header "4. Inventory fails fast: every call gets a 503" \
-  "A timeout only helps with slowness. A quick failure still fails the order (502)." \
-  "Retrying it is the next pattern."
+header "3. Inventory always fails" \
+  "After 4 attempts orders stops and answers 502."
 faults '{"fail_rate":1}'
 order LAPTOP-14 1
+
+header "4. Inventory sometimes slow: up to 600ms, against a 300ms timeout" \
+  "An attempt that times out is abandoned on both sides and retried."
+faults '{"jitter":"600ms"}'
+for _ in 1 2 3 4; do order LAPTOP-14 1; done
+
+header "5. Inventory hangs: every call takes 30s" \
+  "Every attempt times out. 504 after 4 x 300ms plus backoff, not after 30s."
+faults '{"latency":"30s"}'
+order LAPTOP-14 1
+
+header "6. Half of all responses lost AFTER inventory reserved the stock, WITH idempotency keys" \
+  "Retries resend the same key, so inventory replays the first reservation instead of making another."
 faults '{}'
+before=$(stock PHONE-X)
+faults '{"fail_after_rate":0.5}'
+for _ in 1 2 3 4 5; do order PHONE-X 1 8090; done
+faults '{}'
+echo "  stock of PHONE-X: $before before, $(stock PHONE-X) after, for 5 orders."
+
+header "7. Same again, WITHOUT idempotency keys" \
+  "Every lost response that gets retried reserves the stock again."
+before=$(stock PHONE-X)
+faults '{"fail_after_rate":0.5}'
+for _ in 1 2 3 4 5; do order PHONE-X 1 8091; done
+faults '{}'
+echo "  stock of PHONE-X: $before before, $(stock PHONE-X) after, for 5 orders."
 echo

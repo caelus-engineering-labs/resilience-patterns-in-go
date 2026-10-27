@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,5 +112,152 @@ func TestCallerDeadlineIsNotOurTimeout(t *testing.T) {
 	_, err := client.Reserve(ctx, "A", 1)
 	if err == nil || errors.Is(err, ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("got %v, want the caller's deadline, not ErrTimeout", err)
+	}
+}
+
+// flakyInventory starts a real inventory behind a wrapper that answers 503 to
+// the first n reservation calls. If lose is set, those calls still reach
+// inventory and do the work, and only the response is thrown away.
+func flakyInventory(t *testing.T, stock map[string]int, n int32, lose bool) (*httptest.Server, *inventory.Store, *atomic.Int32) {
+	t.Helper()
+	store := inventory.NewStore(stock)
+	real := (&inventory.Server{Store: store, Faults: inventory.NewFaults(inventory.FaultConfig{})}).Routes()
+	var calls atomic.Int32
+	inv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/reservations" && calls.Add(1) <= n {
+			if lose {
+				real.ServeHTTP(httptest.NewRecorder(), r)
+			}
+			http.Error(w, `{"error":"flaky"}`, http.StatusServiceUnavailable)
+			return
+		}
+		real.ServeHTTP(w, r)
+	}))
+	t.Cleanup(inv.Close)
+	return inv, store, &calls
+}
+
+func ordersFor(t *testing.T, inv *httptest.Server, attempts int, noKeys bool) string {
+	t.Helper()
+	client := &InventoryClient{
+		BaseURL:                inv.URL,
+		HTTP:                   inv.Client(),
+		Timeout:                100 * time.Millisecond,
+		Retry:                  RetryPolicy{MaxAttempts: attempts, BaseDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond},
+		DisableIdempotencyKeys: noKeys,
+	}
+	ord := httptest.NewServer((&Server{Inventory: client}).Routes())
+	t.Cleanup(ord.Close)
+	return ord.URL
+}
+
+func TestRetryRidesOutTransientFailures(t *testing.T) {
+	inv, _, calls := flakyInventory(t, map[string]int{"A": 10}, 2, false)
+	url := ordersFor(t, inv, 4, false)
+	if code, body := placeOrder(t, url, `{"sku":"A","qty":1}`); code != 201 {
+		t.Fatalf("got %d %v, want 201", code, body)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("inventory saw %d calls, want 3", calls.Load())
+	}
+}
+
+func TestRetryGivesUpWith502(t *testing.T) {
+	inv, _, calls := flakyInventory(t, map[string]int{"A": 10}, 100, false)
+	url := ordersFor(t, inv, 3, false)
+	code, body := placeOrder(t, url, `{"sku":"A","qty":1}`)
+	if code != 502 || !strings.Contains(body["error"].(string), "after 3 attempts") {
+		t.Fatalf("got %d %v", code, body)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("inventory saw %d calls, want 3", calls.Load())
+	}
+}
+
+func TestOutOfStockIsNotRetried(t *testing.T) {
+	inv, _, calls := flakyInventory(t, map[string]int{"A": 1}, 0, false)
+	url := ordersFor(t, inv, 4, false)
+	if code, _ := placeOrder(t, url, `{"sku":"A","qty":5}`); code != 409 || calls.Load() != 1 {
+		t.Fatalf("got %d after %d calls, want 409 after 1", code, calls.Load())
+	}
+}
+
+// The reason idempotency keys exist: inventory reserved stock twice but
+// orders never heard back. The retry must not reserve a third, fourth...
+func TestLostResponsesWithAndWithoutKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		noKeys    bool
+		wantStock int
+	}{
+		{"with keys", false, 9},   // reserved once, replayed twice
+		{"without keys", true, 7}, // reserved three times for one order
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv, store, _ := flakyInventory(t, map[string]int{"A": 10}, 2, true)
+			url := ordersFor(t, inv, 4, tc.noKeys)
+			if code, body := placeOrder(t, url, `{"sku":"A","qty":1}`); code != 201 {
+				t.Fatalf("got %d %v, want 201", code, body)
+			}
+			if n, _ := store.Stock("A"); n != tc.wantStock {
+				t.Fatalf("stock %d, want %d", n, tc.wantStock)
+			}
+		})
+	}
+}
+
+// slowInventory starts a real inventory behind a wrapper that hangs on the
+// first n reservation calls until the caller gives up. If afterWork is set,
+// the reservation is made first and only the response hangs: the "timed out,
+// but it happened anyway" case.
+func slowInventory(t *testing.T, stock map[string]int, n int32, afterWork bool) (*httptest.Server, *inventory.Store, *atomic.Int32) {
+	t.Helper()
+	store := inventory.NewStore(stock)
+	real := (&inventory.Server{Store: store, Faults: inventory.NewFaults(inventory.FaultConfig{})}).Routes()
+	var calls atomic.Int32
+	inv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/reservations" && calls.Add(1) <= n {
+			if afterWork {
+				real.ServeHTTP(httptest.NewRecorder(), r)
+			} else {
+				io.Copy(io.Discard, r.Body) // see faulty(): lets r.Context() notice the hang-up
+			}
+			<-r.Context().Done()
+			return
+		}
+		real.ServeHTTP(w, r)
+	}))
+	t.Cleanup(inv.Close)
+	return inv, store, &calls
+}
+
+func TestTimedOutAttemptIsRetried(t *testing.T) {
+	inv, store, calls := slowInventory(t, map[string]int{"A": 10}, 1, false)
+	url := ordersFor(t, inv, 3, false)
+	if code, body := placeOrder(t, url, `{"sku":"A","qty":1}`); code != 201 || calls.Load() != 2 {
+		t.Fatalf("got %d %v after %d calls, want 201 after 2", code, body, calls.Load())
+	}
+	if n, _ := store.Stock("A"); n != 9 {
+		t.Fatalf("stock %d, want 9", n)
+	}
+}
+
+func TestTimedOutAfterWorkIsReservedOnce(t *testing.T) {
+	inv, store, _ := slowInventory(t, map[string]int{"A": 10}, 2, true)
+	url := ordersFor(t, inv, 4, false)
+	if code, body := placeOrder(t, url, `{"sku":"A","qty":1}`); code != 201 {
+		t.Fatalf("got %d %v, want 201", code, body)
+	}
+	if n, _ := store.Stock("A"); n != 9 {
+		t.Fatalf("stock %d, want 9: two timed-out attempts did the work, the key must stop a repeat", n)
+	}
+}
+
+func TestEveryAttemptTimesOutGives504(t *testing.T) {
+	inv, _, calls := slowInventory(t, map[string]int{"A": 10}, 100, false)
+	url := ordersFor(t, inv, 3, false)
+	code, body := placeOrder(t, url, `{"sku":"A","qty":1}`)
+	if code != 504 || calls.Load() != 3 || !strings.Contains(body["error"].(string), "after 3 attempts") {
+		t.Fatalf("got %d %v after %d calls, want 504 after 3", code, body, calls.Load())
 	}
 }

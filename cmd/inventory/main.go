@@ -16,6 +16,7 @@ func main() {
 	flag.DurationVar(&cfg.Latency, "latency", 20*time.Millisecond, "base response time")
 	flag.DurationVar(&cfg.Jitter, "jitter", 10*time.Millisecond, "random extra latency, up to this much")
 	flag.Float64Var(&cfg.FailRate, "fail-rate", 0, "probability (0..1) of a 503")
+	flag.Float64Var(&cfg.FailAfterRate, "fail-after-rate", 0, "probability (0..1) of doing the work, then a 503")
 	flag.Parse()
 
 	srv := &inventory.Server{

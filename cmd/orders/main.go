@@ -13,16 +13,27 @@ import (
 func main() {
 	addr := flag.String("addr", ":8090", "listen address")
 	inventoryURL := flag.String("inventory", "http://localhost:9001", "inventory service base URL")
-	timeout := flag.Duration("timeout", 500*time.Millisecond, "give up on an inventory call after this long (0 = never)")
+	timeout := flag.Duration("timeout", 500*time.Millisecond, "give up on one attempt after this long (0 = never)")
+	var retry orders.RetryPolicy
+	flag.IntVar(&retry.MaxAttempts, "attempts", 4, "tries per reservation, including the first (1 = no retries)")
+	flag.DurationVar(&retry.BaseDelay, "backoff", 50*time.Millisecond, "upper bound of the first retry wait, doubled each time")
+	flag.DurationVar(&retry.MaxDelay, "max-backoff", time.Second, "upper bound of any retry wait")
+	noKeys := flag.Bool("no-idempotency-keys", false, "stop sending Idempotency-Key (unsafe, for the demo)")
 	flag.Parse()
 
+	retry.OnRetry = func(attempt int, err error, wait time.Duration) {
+		log.Printf("attempt %d/%d failed: %v; retrying in %v", attempt, retry.MaxAttempts, err, wait.Round(time.Millisecond))
+	}
 	srv := &orders.Server{
 		Inventory: &orders.InventoryClient{
-			BaseURL: *inventoryURL,
-			HTTP:    &http.Client{}, // no Client.Timeout: the per-call context deadline does the job
-			Timeout: *timeout,
+			BaseURL:                *inventoryURL,
+			HTTP:                   &http.Client{}, // no Client.Timeout: the per-attempt context deadline does the job
+			Timeout:                *timeout,
+			Retry:                  retry,
+			DisableIdempotencyKeys: *noKeys,
 		},
 	}
-	log.Printf("orders on %s, inventory at %s, timeout %v", *addr, *inventoryURL, *timeout)
+	log.Printf("orders on %s, inventory at %s, timeout %v per attempt, %d attempts, backoff %v..%v, idempotency keys %v",
+		*addr, *inventoryURL, *timeout, retry.MaxAttempts, retry.BaseDelay, retry.MaxDelay, !*noKeys)
 	log.Fatal(http.ListenAndServe(*addr, srv.Routes()))
 }

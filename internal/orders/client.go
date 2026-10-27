@@ -5,6 +5,8 @@ package orders
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,45 +46,70 @@ type Reservation struct {
 // InventoryClient is the one place orders talks to inventory. Every
 // resilience pattern in this repo will be added here, around Reserve.
 //
-// Patterns so far: a timeout on every call.
-// Still missing: retries. One transient failure still fails the order.
+// Patterns so far: a timeout on every attempt, and retries with backoff made
+// safe by idempotency keys.
+// Still missing: anything that remembers failure. When inventory is down,
+// every order still pays for every attempt.
 type InventoryClient struct {
 	BaseURL string
 	HTTP    *http.Client
 
-	// Timeout bounds one call to inventory end to end: connecting, sending,
-	// waiting for the answer and reading the body. 0 means wait forever.
+	// Timeout bounds one attempt end to end: connecting, sending, waiting
+	// for the answer and reading the body. 0 means wait forever.
 	Timeout time.Duration
+
+	Retry RetryPolicy
+
+	// DisableIdempotencyKeys stops sending the Idempotency-Key header. A
+	// retry can then reserve the same stock twice. It exists only so the
+	// demo can show that happening.
+	DisableIdempotencyKeys bool
 }
 
-// Reserve holds qty units of sku, or gives up after c.Timeout.
+// Reserve holds qty units of sku. Each attempt gets its own Timeout, and
+// transient failures, timeouts included, are retried. Every attempt sends the
+// same idempotency key, so inventory reserves at most once per call however
+// many attempts it takes, even when an attempt that timed out did the work.
 func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Reservation, error) {
-	return c.reserveOnce(ctx, sku, qty)
+	var key string
+	if !c.DisableIdempotencyKeys {
+		key = newIdempotencyKey()
+	}
+	var res Reservation
+	err := c.Retry.Do(ctx, func() error {
+		var err error
+		res, err = c.reserveOnce(ctx, key, sku, qty)
+		return err
+	})
+	return res, err
 }
 
-// reserveOnce makes one call under its own deadline. WithTimeoutCause tags
-// that deadline with ErrTimeout, so when the context ends we can tell our
-// own timeout apart from the caller hanging up or the caller's own deadline.
-func (c *InventoryClient) reserveOnce(ctx context.Context, sku string, qty int) (Reservation, error) {
+// reserveOnce makes one attempt under its own deadline. WithTimeoutCause tags
+// that deadline with ErrTimeout, so when the context ends we can tell our own
+// timeout apart from the caller hanging up or the caller's own deadline.
+func (c *InventoryClient) reserveOnce(ctx context.Context, key, sku string, qty int) (Reservation, error) {
 	if c.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeoutCause(ctx, c.Timeout, ErrTimeout)
 		defer cancel()
 	}
-	res, err := c.call(ctx, sku, qty)
+	res, err := c.call(ctx, key, sku, qty)
 	if err != nil && errors.Is(context.Cause(ctx), ErrTimeout) {
 		return Reservation{}, fmt.Errorf("%w: no answer within %v", ErrTimeout, c.Timeout)
 	}
 	return res, err
 }
 
-func (c *InventoryClient) call(ctx context.Context, sku string, qty int) (Reservation, error) {
+func (c *InventoryClient) call(ctx context.Context, key, sku string, qty int) (Reservation, error) {
 	body, _ := json.Marshal(map[string]any{"sku": sku, "qty": qty})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/reservations", bytes.NewReader(body))
 	if err != nil {
 		return Reservation{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -108,4 +135,10 @@ func (c *InventoryClient) call(ctx context.Context, sku string, qty int) (Reserv
 		json.NewDecoder(resp.Body).Decode(&e)
 		return Reservation{}, &UpstreamError{Status: resp.StatusCode, Body: e.Error}
 	}
+}
+
+func newIdempotencyKey() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	return hex.EncodeToString(b)
 }

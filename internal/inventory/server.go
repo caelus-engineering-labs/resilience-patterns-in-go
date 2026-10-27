@@ -2,11 +2,14 @@ package inventory
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -47,8 +50,35 @@ func (s *Server) faulty(next http.HandlerFunc) http.Handler {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 
+		// The caller's deadline, if it sent one: refuse work that cannot
+		// finish in time, and bound the rest by it.
+		if budget, ok := callerBudget(r); ok {
+			typical := s.Faults.Get().Latency
+			if budget <= 0 || budget < typical {
+				why := fmt.Sprintf("the work takes about %v, the caller allows only %v", typical, budget)
+				if budget <= 0 {
+					why = "the caller's deadline has already passed"
+				}
+				log.Printf("%s %s refused up front: %s", r.Method, r.URL.Path, why)
+				refuseForDeadline(w, why)
+				return
+			}
+			ctx, cancel := context.WithTimeoutCause(r.Context(), budget, errCallerDeadline)
+			defer cancel()
+			r = r.WithContext(ctx)
+		}
+		stopped := func() bool { // did the caller's deadline end this, rather than a hang-up?
+			if !errors.Is(context.Cause(r.Context()), errCallerDeadline) {
+				return false
+			}
+			log.Printf("%s %s stopped: the caller's deadline passed, nobody is waiting for this any more", r.Method, r.URL.Path)
+			refuseForDeadline(w, "the caller's deadline passed before the work was done")
+			return true
+		}
+
 		release, err := s.Faults.Worker(r.Context()) // queue for a worker, if there is a limit
 		if err != nil {
+			stopped()
 			return // the caller gave up while queued
 		}
 		defer release()
@@ -56,7 +86,9 @@ func (s *Server) faulty(next http.HandlerFunc) http.Handler {
 		if err := s.Faults.Inject(r.Context()); err != nil {
 			if errors.Is(err, ErrInjected) {
 				writeError(w, http.StatusServiceUnavailable, err)
+				return
 			}
+			stopped()
 			return // the caller hung up, nobody is listening
 		}
 		if s.Faults.LoseResponse() {
@@ -66,6 +98,29 @@ func (s *Server) faulty(next http.HandlerFunc) http.Handler {
 		}
 		next(w, r)
 	})
+}
+
+// Deadline propagation. A caller sends the time it is still willing to wait
+// as a number of milliseconds. Relative, not an absolute time, so the two
+// machines' clocks do not have to agree. gRPC does the same.
+const (
+	timeoutHeader         = "X-Request-Timeout-Ms"
+	deadlineRefusedHeader = "X-Deadline-Exceeded" // on a 504, tells the caller it was the deadline
+)
+
+var errCallerDeadline = errors.New("caller's deadline passed")
+
+func callerBudget(r *http.Request) (time.Duration, bool) {
+	ms, err := strconv.ParseInt(r.Header.Get(timeoutHeader), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
+func refuseForDeadline(w http.ResponseWriter, why string) {
+	w.Header().Set(deadlineRefusedHeader, "true")
+	writeError(w, http.StatusGatewayTimeout, errors.New(why))
 }
 
 // discardWriter is a ResponseWriter that throws everything away.
@@ -159,10 +214,14 @@ func logRequests(next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
 		took := time.Since(start).Round(time.Millisecond)
+		budget := ""
+		if b, ok := callerBudget(r); ok {
+			budget = fmt.Sprintf(", caller allowed %v", b)
+		}
 		if rec.status == 0 { // handler wrote nothing because the caller went away
-			log.Printf("%s %s -> abandoned after %v, caller hung up", r.Method, r.URL.Path, took)
+			log.Printf("%s %s -> abandoned after %v, caller hung up%s", r.Method, r.URL.Path, took, budget)
 			return
 		}
-		log.Printf("%s %s -> %d %s (%v)", r.Method, r.URL.Path, rec.status, http.StatusText(rec.status), took)
+		log.Printf("%s %s -> %d %s (%v%s)", r.Method, r.URL.Path, rec.status, http.StatusText(rec.status), took, budget)
 	})
 }

@@ -33,6 +33,8 @@ func main() {
 	var hedge orders.HedgeConfig
 	flag.DurationVar(&hedge.After, "hedge-after", 0, "send another copy of an inventory call with no answer after this long (0 = no hedging)")
 	flag.IntVar(&hedge.Max, "hedge-max", 1, "extra copies of a call at most")
+	deadline := flag.Duration("deadline", 2*time.Second, "most time one order may take, across all attempts (0 = no limit)")
+	propagate := flag.Bool("propagate-deadline", true, "tell inventory how long we will wait, in X-Request-Timeout-Ms")
 	var fallback orders.FallbackConfig
 	flag.BoolVar(&fallback.Enabled, "fallback", true, "accept orders as pending while inventory is unavailable, and reserve them later")
 	flag.IntVar(&fallback.MaxPending, "pending-max", 100, "pending orders held at once; beyond this, 503")
@@ -63,6 +65,7 @@ func main() {
 	srv := &orders.Server{
 		Limiter:  limiter,
 		Fallback: fallback,
+		Deadline: *deadline,
 		Inventory: &orders.InventoryClient{
 			BaseURL:                *inventoryURL,
 			HTTP:                   &http.Client{}, // no Client.Timeout: the per-attempt context deadline does the job
@@ -72,6 +75,7 @@ func main() {
 			Bulkhead:               bh,
 			Hedge:                  hedge,
 			Logf:                   log.Printf,
+			PropagateDeadline:      *propagate,
 			DisableIdempotencyKeys: *noKeys,
 		},
 	}
@@ -80,6 +84,7 @@ func main() {
 	if cb != nil {
 		log.Printf("circuit breaker: opens after %d failures in a row, stays open %v", breaker.FailureThreshold, breaker.OpenFor)
 	}
+	log.Printf("deadline: %v per order (0 = none), propagated to inventory: %v", *deadline, *propagate)
 	if hedge.After > 0 {
 		log.Printf("hedging: another copy after %v without an answer, at most %d extra", hedge.After, hedge.Max)
 	}

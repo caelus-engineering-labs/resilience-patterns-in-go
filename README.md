@@ -27,7 +27,8 @@ Each pattern builds on the one before it.
 | `04-bulk-head` | Cap how many calls to inventory can be in flight at once |
 | `05-rate-limiter` | Limit how often each client may place orders, with five strategies to choose from |
 | `06-fallback` | Accept orders as pending while inventory is unavailable, and reserve them later |
-| `07-hedged-requests` | Send another copy of a slow call and take the first answer (**this branch**) |
+| `07-hedged-requests` | Send another copy of a slow call and take the first answer |
+| `08-deadline-propagation` | A time budget per order, shared with inventory so it can refuse or stop work nobody will wait for (**this branch**) |
 
 ## Layout
 
@@ -46,7 +47,7 @@ Each pattern builds on the one before it.
 | [internal/orders/fallback.go](internal/orders/fallback.go) | The fallback: an in-memory order book, the pending queue and the reconciler |
 | [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses, and falls back to pending |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
-| [demo.sh](demo.sh) | Gives inventory a slow tail, then sends 20 orders through orders with and without hedging and compares their latency and the calls they cost |
+| [demo.sh](demo.sh) | Puts inventory in trouble twice, and compares orders with an 800ms deadline it shares with inventory against orders with no deadline at all |
 
 ## Run it
 
@@ -80,7 +81,7 @@ when inventory restarts.
 
 | Request | Responses |
 |---|---|
-| `POST /reservations` `{"sku","qty"}`, optional `Idempotency-Key` header | `201` reservation, `400`, `404`, `409`, `422` key reused for a different request, `503` injected failure |
+| `POST /reservations` `{"sku","qty"}`, optional `Idempotency-Key` and `X-Request-Timeout-Ms` headers | `201` reservation, `400`, `404`, `409`, `422` key reused for a different request, `503` injected failure, `504` with `X-Deadline-Exceeded: true` when the caller's deadline is too short or passed |
 | `GET /stock/{sku}` | `200` `{"sku","available"}`, `404` |
 | `GET /admin/faults` | current fault config |
 | `PUT /admin/faults` | replace it |
@@ -813,7 +814,7 @@ unlucky: both copies were slow, so the first one won after all.
 
 ### What the demo shows
 
-`./demo.sh` gives inventory a long tail (`slow_rate 0.2`,
+The demo on `07-hedged-requests` gives inventory a long tail (`slow_rate 0.2`,
 `slow_latency 1s`, with a 2s timeout so nothing times out), then sends 20
 orders one at a time through orders without hedging (:8091) and with
 `-hedge-after 100ms -hedge-max 2` (:8090). Each order gets a latency bar,
@@ -850,6 +851,95 @@ It does not fix a slow service.
   a load balancer, the second copy usually lands on a different, and
   probably not slow, instance. That is where hedging helps most.
 
+## The deadline propagation pattern
+
+Each earlier pattern has its own clock: a timeout per attempt, a backoff
+between attempts, a delay before a hedge. Nothing adds them up. With the
+defaults, one order can take 4 attempts x 500 ms plus backoff, about 2.35
+s, whatever the customer was willing to wait. And inventory knows nothing
+about any of it. It starts work that cannot possibly finish in time, and
+keeps going until it notices the caller hung up.
+
+Deadline propagation fixes both, in three parts:
+
+1. **A deadline per order.** `-deadline` sets one budget for the whole
+   order: every attempt, hedge and backoff wait. It is a context deadline,
+   so each attempt automatically gets the sooner of its own timeout and
+   what is left of the budget.
+2. **No retry without time for it.** If the deadline would pass before
+   the next backoff wait ends, the retry loop stops at once with
+   `ErrNoTimeLeft` instead of sleeping into the deadline.
+3. **Inventory is told.** Every call carries `X-Request-Timeout-Ms`: how
+   many milliseconds the caller will still wait. Inventory refuses work it
+   cannot finish in time, and stops work when that time is up.
+
+```sh
+go run ./cmd/orders -deadline 2s -propagate-deadline   # the defaults
+go run ./cmd/orders -deadline 0 -propagate-deadline=false   # as before this branch
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-deadline` | `2s` | Most time one order may take, across all attempts. `0` means no limit beyond the per-attempt timeout |
+| `-propagate-deadline` | `true` | Send inventory the time left on every call |
+
+### The decisions that matter
+
+1. **Relative, not absolute.** The header says "250" (ms left), not "until
+   12:00:01.250". An absolute time only works if both machines' clocks
+   agree. A relative one loses only the time the request spends on the
+   wire. gRPC's `grpc-timeout` works the same way.
+2. **Inventory refuses what it cannot finish.** If the time allowed is
+   less than its usual time for the work, inventory answers `504` at once,
+   marked `X-Deadline-Exceeded`, and does nothing. Here "usual time" is the
+   configured latency. A real service would use a measured value, such as
+   its median latency.
+3. **Inventory stops what nobody is waiting for.** Inventory bounds its own
+   work by the deadline it was given. Until now it stopped only when it
+   noticed the caller hang up. That signal works here because orders talks
+   to inventory directly. It does not survive a proxy that keeps the
+   connection open, a queue, or inventory calling a further service. A
+   deadline survives all three, and can be passed on again.
+4. **Out of time is not inventory's fault.** `ErrNoTimeLeft` and
+   `ErrDeadline` are not retried (the next try would have even less time)
+   and do not count against the breaker (inventory is fine, the budget was
+   short). They do count as "inventory could not answer", so the fallback
+   from `06-fallback` takes over and the order becomes pending.
+5. **One clear answer.** When the order's own deadline is what ended it,
+   the error says just that, `order deadline passed: all 800ms used up`,
+   not whatever the last attempt happened to be doing when time ran out.
+
+### What the demo shows
+
+`./demo.sh` runs orders with `-deadline 800ms` on :8090, and a copy with
+`-deadline 0 -propagate-deadline=false` on :8091. Both time out each
+attempt at 300 ms and try up to 4 times. After each order the demo adds up
+how much time inventory spent on requests that reserved nothing.
+
+| Step | Inventory | No deadline | 800 ms deadline, propagated |
+|---|---|---|---|
+| 1 | 100 ms per call | `201` | `201`. Inventory's log shows `caller allowed 299ms` |
+| 2 | every call hangs | `504` after 1.35 s; 4 calls, 1.2 s of wasted inventory work | `504` at 0.80 s, `all 800ms used up`. The third attempt was sent with only the 155 ms left, and inventory stopped each call itself when its time was up |
+| 3 | the work takes 400 ms, an attempt allows 300 | `504` after 1.45 s; inventory works 300 ms on each of 4 calls, for nothing | `504` in 1 ms: inventory refused up front, `the work takes about 400ms, the caller allows only 299ms`. No retries, no wasted work |
+
+```
+inventory | POST /reservations refused up front: the work takes about 400ms, the caller allows only 299ms
+inventory | POST /reservations -> 504 Gateway Timeout (0s, caller allowed 299ms)
+orders    | PHONE-X x1 -> 504 out of time after 1ms: not enough time left before the deadline: inventory refused: ...
+```
+
+### Kept simple on purpose
+
+- **Only one hop.** Inventory calls nothing further, so the deadline stops
+  there. In a longer chain, each service would pass on what is left of its
+  own deadline, minus a little for its own work.
+- **The usual time is configured, not measured.** Inventory decides "too
+  short" from its configured latency. A real service would track its own
+  latency, and might refuse only when the budget is below, say, its p50.
+- **No minimum per attempt.** Orders will send a last attempt with only a
+  few milliseconds left, and inventory then refuses it. A floor such as
+  "do not start an attempt with less than 50 ms left" would save that call.
+
 ## What is done, and what is left
 
 1. ~~No timeout.~~ Done in `01-timeout-pattern`.
@@ -858,12 +948,11 @@ It does not fix a slow service.
 4. ~~No limit on concurrency.~~ Done in `04-bulk-head`.
 5. ~~No fallback.~~ Done in `06-fallback`.
 6. ~~No limit on callers.~~ Done in `05-rate-limiter`.
-7. ~~No answer to slow outliers.~~ Done in this branch.
+7. ~~No answer to slow outliers.~~ Done in `07-hedged-requests`.
+8. ~~No overall time limit.~~ Done in this branch.
 
-Patterns not covered here, each of which would fit the same setup: deadline propagation
-(tell inventory how long orders will wait, and cap the total time across
-retries), retry budgets, load shedding inside inventory, and adaptive
-concurrency limits.
+Patterns not covered here, each of which would fit the same setup: retry
+budgets, load shedding inside inventory, and adaptive concurrency limits.
 
 These choices from the baseline still hold:
 

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -24,6 +25,22 @@ var (
 // ErrTimeout means inventory did not answer within InventoryClient.Timeout.
 // The outcome is unknown: the work may or may not have happened.
 var ErrTimeout = errors.New("inventory timed out")
+
+// Deadline errors. ErrDeadline: the order's whole time budget is used up.
+// ErrNoTimeLeft: what is left is too little to be worth another try, either
+// because inventory said so or because the next retry would start too late.
+// Neither means inventory is unwell, so neither counts against the breaker,
+// and neither is retried: the next try would have even less time.
+var (
+	ErrDeadline   = errors.New("order deadline passed")
+	ErrNoTimeLeft = errors.New("not enough time left before the deadline")
+)
+
+// Deadline propagation headers, shared with inventory.
+const (
+	timeoutHeader         = "X-Request-Timeout-Ms" // ms the caller will still wait
+	deadlineRefusedHeader = "X-Deadline-Exceeded"  // set on a 504 that was about the deadline
+)
 
 // UpstreamError means inventory answered, but not with anything useful.
 type UpstreamError struct {
@@ -49,8 +66,9 @@ type Reservation struct {
 // Patterns so far, from the inside out, for every copy of an attempt: a
 // timeout, a circuit breaker and a bulkhead; for every attempt, hedging (a
 // second copy if the first is slow); around all attempts, retries with
-// backoff. Idempotency keys make the retries and the hedges safe.
-// When all of that still ends without an answer, the fallback in fallback.go
+// backoff. Idempotency keys make the retries and the hedges safe. The
+// order's deadline bounds all of it, and every call tells inventory how much
+// of it is left. When all of that still ends without an answer, the fallback in fallback.go
 // takes over from the caller's side.
 type InventoryClient struct {
 	BaseURL string
@@ -73,6 +91,11 @@ type InventoryClient struct {
 
 	// Logf, if set, narrates hedging. nil is silent.
 	Logf func(format string, args ...any)
+
+	// PropagateDeadline sends inventory the time left on every call, in
+	// X-Request-Timeout-Ms, so it can refuse work that cannot finish in time
+	// and stop work nobody is waiting for any more.
+	PropagateDeadline bool
 
 	// DisableIdempotencyKeys stops sending the Idempotency-Key header. A
 	// retry can then reserve the same stock twice. It exists only so the
@@ -155,6 +178,10 @@ func (c *InventoryClient) call(ctx context.Context, key, sku string, qty int) (R
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
+	if deadline, ok := ctx.Deadline(); ok && c.PropagateDeadline {
+		// The sooner of this attempt's timeout and the order's own deadline.
+		req.Header.Set(timeoutHeader, strconv.FormatInt(max(0, time.Until(deadline).Milliseconds()), 10))
+	}
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -178,6 +205,9 @@ func (c *InventoryClient) call(ctx context.Context, key, sku string, qty int) (R
 			Error string `json:"error"`
 		}
 		json.NewDecoder(resp.Body).Decode(&e)
+		if resp.StatusCode == http.StatusGatewayTimeout && resp.Header.Get(deadlineRefusedHeader) != "" {
+			return Reservation{}, fmt.Errorf("%w: inventory refused: %s", ErrNoTimeLeft, e.Error)
+		}
 		return Reservation{}, &UpstreamError{Status: resp.StatusCode, Body: e.Error}
 	}
 }
@@ -191,7 +221,8 @@ func IsInventoryFailure(err error) bool {
 		return false
 	}
 	if errors.Is(err, ErrUnknownSKU) || errors.Is(err, ErrOutOfStock) ||
-		errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) {
+		errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) ||
+		errors.Is(err, ErrNoTimeLeft) || errors.Is(err, ErrDeadline) {
 		return false
 	}
 	var up *UpstreamError
@@ -209,7 +240,8 @@ func IsInventoryUnavailable(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) || IsInventoryFailure(err)
+	return errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) ||
+		errors.Is(err, ErrNoTimeLeft) || errors.Is(err, ErrDeadline) || IsInventoryFailure(err)
 }
 
 func newIdempotencyKey() string {

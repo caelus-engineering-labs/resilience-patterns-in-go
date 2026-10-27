@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +39,10 @@ type Server struct {
 	// Fallback, when enabled, accepts orders as pending while inventory is
 	// unavailable. Run Reconcile in the background to settle them.
 	Fallback FallbackConfig
+
+	// Deadline is the most time one order may take, across every attempt,
+	// hedge and backoff wait. 0 means no limit beyond the per-attempt timeout.
+	Deadline time.Duration
 
 	nextID atomic.Int64
 	book   orderBook
@@ -83,10 +88,22 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx := r.Context()
+	if s.Deadline > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, s.Deadline, ErrDeadline)
+		defer cancel()
+	}
+
 	start := time.Now()
 	key := s.Inventory.NewKey()
-	res, err := s.Inventory.ReserveWithKey(r.Context(), key, req.SKU, req.Qty)
+	res, err := s.Inventory.ReserveWithKey(ctx, key, req.SKU, req.Qty)
 	took := time.Since(start).Round(time.Millisecond)
+	if err != nil && r.Context().Err() == nil && errors.Is(context.Cause(ctx), ErrDeadline) {
+		// Our own budget ran out. Whatever the last attempt said ("context
+		// deadline exceeded" somewhere inside a transport error) is just noise.
+		err = fmt.Errorf("%w: all %v used up", ErrDeadline, s.Deadline)
+	}
 
 	// One log line per order: what was asked, what we answered, how long it took.
 	what := fmt.Sprintf("%s x%d", req.SKU, req.Qty)
@@ -101,6 +118,9 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 		log.Printf("%s -> caller hung up after %v, nobody to answer", what, took)
 	case s.Fallback.Enabled && IsInventoryUnavailable(err):
 		s.acceptAsPending(w, what, key, req.SKU, req.Qty, err, took)
+	case errors.Is(err, ErrDeadline), errors.Is(err, ErrNoTimeLeft):
+		log.Printf("%s -> 504 out of time after %v: %v", what, took, err)
+		writeError(w, http.StatusGatewayTimeout, err)
 	case errors.Is(err, ErrBulkheadFull):
 		log.Printf("%s -> 503 refused by the bulkhead, inventory not called: %v (%v)", what, err, took)
 		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("orders is at capacity for inventory calls: %w", err))

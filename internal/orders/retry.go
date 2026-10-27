@@ -46,6 +46,11 @@ func (p RetryPolicy) Do(ctx context.Context, op func() error) error {
 		}
 
 		wait := p.backoff(attempt)
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait {
+			// The deadline would pass before the next try even starts.
+			return fmt.Errorf("%w to retry after attempt %d (%v left, next try in %v): %w", ErrNoTimeLeft,
+				attempt, time.Until(deadline).Round(time.Millisecond), wait.Round(time.Millisecond), err)
+		}
 		if p.OnRetry != nil {
 			p.OnRetry(attempt, err, wait)
 		}
@@ -75,13 +80,16 @@ func (p RetryPolicy) backoff(attempt int) time.Duration {
 //   - Business answers (unknown SKU, out of stock) never change on retry.
 //   - An open circuit or a full bulkhead means "don't call inventory now",
 //     so neither is retried.
+//   - Running out of time is not retried either: the next try would have
+//     even less of it.
 //   - 429, 502, 503 and 504 mean "not right now", so they are retried.
 //   - Any other status, such as 400, 422 or 500, is treated as a bug and is
 //     not retried. Repeating a broken request only adds load.
 //   - Transport errors (connection refused or reset, a broken body) are retried.
 func Retryable(err error) bool {
 	if errors.Is(err, ErrUnknownSKU) || errors.Is(err, ErrOutOfStock) ||
-		errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) {
+		errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) ||
+		errors.Is(err, ErrNoTimeLeft) || errors.Is(err, ErrDeadline) {
 		return false
 	}
 	var up *UpstreamError

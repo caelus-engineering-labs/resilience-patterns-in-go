@@ -199,3 +199,45 @@ func TestQueuedCallerLeavingFreesNothing(t *testing.T) {
 		r()
 	}
 }
+
+func TestCallerDeadline(t *testing.T) {
+	store := NewStore(map[string]int{"A": 10})
+	faults := NewFaults(FaultConfig{})
+	ts := httptest.NewServer((&Server{Store: store, Faults: faults}).Routes())
+	defer ts.Close()
+	post := func(budget string) (*http.Response, time.Duration) {
+		req, _ := http.NewRequest("POST", ts.URL+"/reservations", strings.NewReader(`{"sku":"A","qty":1}`))
+		req.Header.Set(timeoutHeader, budget)
+		start := time.Now()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp, time.Since(start)
+	}
+
+	// Typical work takes 200ms, the caller allows 50ms: refused at once.
+	faults.Set(FaultConfig{Latency: 200 * time.Millisecond})
+	if resp, took := post("50"); resp.StatusCode != 504 || resp.Header.Get(deadlineRefusedHeader) == "" || took > 100*time.Millisecond {
+		t.Fatalf("too-short budget: %d after %v, want a quick 504 marked as a deadline", resp.StatusCode, took)
+	}
+	if resp, _ := post("0"); resp.StatusCode != 504 {
+		t.Fatalf("budget already spent: %d, want 504", resp.StatusCode)
+	}
+
+	// Usually quick, but this one is slow: stopped when the 100ms budget runs out.
+	faults.Set(FaultConfig{SlowRate: 1, SlowLatency: time.Second})
+	if resp, took := post("100"); resp.StatusCode != 504 || took < 90*time.Millisecond || took > 500*time.Millisecond {
+		t.Fatalf("slow work: %d after %v, want 504 at about 100ms", resp.StatusCode, took)
+	}
+
+	// Enough time: it just works.
+	faults.Set(FaultConfig{})
+	if resp, _ := post("1000"); resp.StatusCode != 201 {
+		t.Fatalf("enough time: %d, want 201", resp.StatusCode)
+	}
+	if n, _ := store.Stock("A"); n != 9 {
+		t.Fatalf("stock %d, want 9: only the last request did any work", n)
+	}
+}

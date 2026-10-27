@@ -46,10 +46,10 @@ type Reservation struct {
 // InventoryClient is the one place orders talks to inventory. Every
 // resilience pattern in this repo will be added here, around Reserve.
 //
-// Patterns so far: a timeout on every attempt, and retries with backoff made
-// safe by idempotency keys.
-// Still missing: anything that remembers failure. When inventory is down,
-// every order still pays for every attempt.
+// Patterns so far, from the inside out: a timeout on every attempt, a circuit
+// breaker around every attempt, and retries with backoff made safe by
+// idempotency keys.
+// Still missing: a cap on how many calls can be in flight at once.
 type InventoryClient struct {
 	BaseURL string
 	HTTP    *http.Client
@@ -60,14 +60,18 @@ type InventoryClient struct {
 
 	Retry RetryPolicy
 
+	// Breaker guards each attempt. nil means no breaker.
+	Breaker *Breaker
+
 	// DisableIdempotencyKeys stops sending the Idempotency-Key header. A
 	// retry can then reserve the same stock twice. It exists only so the
 	// demo can show that happening.
 	DisableIdempotencyKeys bool
 }
 
-// Reserve holds qty units of sku. Each attempt gets its own Timeout, and
-// transient failures, timeouts included, are retried. Every attempt sends the
+// Reserve holds qty units of sku. Each attempt gets its own Timeout and goes
+// through the Breaker, and transient failures, timeouts included, are
+// retried. An open circuit is not retried: the answer would be the same. Every attempt sends the
 // same idempotency key, so inventory reserves at most once per call however
 // many attempts it takes, even when an attempt that timed out did the work.
 func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Reservation, error) {
@@ -77,9 +81,11 @@ func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Res
 	}
 	var res Reservation
 	err := c.Retry.Do(ctx, func() error {
-		var err error
-		res, err = c.reserveOnce(ctx, key, sku, qty)
-		return err
+		return c.Breaker.Do(ctx, func() error {
+			var err error
+			res, err = c.reserveOnce(ctx, key, sku, qty)
+			return err
+		})
 	})
 	return res, err
 }
@@ -135,6 +141,21 @@ func (c *InventoryClient) call(ctx context.Context, key, sku string, qty int) (R
 		json.NewDecoder(resp.Body).Decode(&e)
 		return Reservation{}, &UpstreamError{Status: resp.StatusCode, Body: e.Error}
 	}
+}
+
+// IsInventoryFailure reports whether err says inventory itself is unwell:
+// 5xx, 429, a timeout or a transport error. These count against the circuit
+// breaker. Business answers (404, 409) mean inventory is working fine, and
+// other 4xx mean our request was wrong, so neither counts.
+func IsInventoryFailure(err error) bool {
+	if errors.Is(err, ErrUnknownSKU) || errors.Is(err, ErrOutOfStock) || errors.Is(err, ErrCircuitOpen) {
+		return false
+	}
+	var up *UpstreamError
+	if errors.As(err, &up) {
+		return up.Status >= 500 || up.Status == http.StatusTooManyRequests
+	}
+	return true
 }
 
 func newIdempotencyKey() string {

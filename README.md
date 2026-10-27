@@ -22,7 +22,8 @@ Each pattern builds on the one before it.
 |---|---|
 | `main` | The two services, with no resilience at all |
 | `01-timeout-pattern` | A deadline on every call to inventory |
-| `02-retry-pattern` | Retries with exponential backoff and jitter, made safe by idempotency keys (**this branch**) |
+| `02-retry-pattern` | Retries with exponential backoff and jitter, made safe by idempotency keys |
+| `03-circuit-breaker` | Stop calling inventory for a while once it keeps failing (**this branch**) |
 
 ## Layout
 
@@ -31,11 +32,12 @@ Each pattern builds on the one before it.
 | [internal/inventory/store.go](internal/inventory/store.go) | In-memory stock and reservations |
 | [internal/inventory/faults.go](internal/inventory/faults.go) | Fault injector: latency, jitter, failure rate, changeable while running |
 | [internal/inventory/server.go](internal/inventory/server.go) | Inventory HTTP API, admin endpoint, one access-log line per request |
-| [internal/orders/client.go](internal/orders/client.go) | `InventoryClient`, where every resilience pattern is added. The timeout is in `reserveOnce`, the retry loop in `Reserve` |
+| [internal/orders/client.go](internal/orders/client.go) | `InventoryClient`, where every resilience pattern is added. The timeout is in `reserveOnce`; `Reserve` wraps it in the breaker, then the retry loop |
 | [internal/orders/retry.go](internal/orders/retry.go) | `RetryPolicy` and `Retryable`: the retry pattern itself |
+| [internal/orders/breaker.go](internal/orders/breaker.go) | `Breaker`: the circuit breaker, about 150 lines with comments |
 | [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
-| [demo.sh](demo.sh) | Starts inventory and two copies of orders (with and without idempotency keys), makes inventory flaky and slow, prints one line per order plus what each service logged |
+| [demo.sh](demo.sh) | Starts inventory and two copies of orders (with and without a breaker), takes inventory down and brings it back, prints one line per order plus what each service logged |
 
 ## Run it
 
@@ -61,8 +63,8 @@ when inventory restarts.
 
 | Request | Responses |
 |---|---|
-| `POST /orders` `{"sku","qty"}` | `201` order, `400` bad input, `404` unknown SKU, `409` out of stock, `502` inventory failed, `504` inventory too slow |
-| `GET /healthz` | `200` |
+| `POST /orders` `{"sku","qty"}` | `201` order, `400` bad input, `404` unknown SKU, `409` out of stock, `502` inventory failed, `503` circuit open (inventory not called), `504` inventory too slow |
+| `GET /healthz` | `200` `{"status":"ok","inventory_circuit":"closed"}` (or `open`, `half-open`, `disabled`) |
 
 **inventory**
 
@@ -142,7 +144,8 @@ The decisions that matter:
    the work. Inventory would keep doing it for nobody.
 
 The demo on `01-timeout-pattern` shows timeouts on their own, next to a copy
-of orders without one. This branch's demo shows them working with retries.
+of orders without one. The demo on `02-retry-pattern` shows them working
+with retries.
 
 ### A timeout is an unknown outcome
 
@@ -197,7 +200,8 @@ go run ./cmd/orders -timeout 500ms -attempts 4 -backoff 50ms -max-backoff 1s   #
 
 A timeout on each attempt turns a stuck call into a failure that can be
 retried. With jitter of 600 ms and a 300 ms timeout, about half of all first
-attempts time out, but the retry usually lands on a fast response:
+attempts time out, but the retry usually lands on a fast response (from the
+`02-retry-pattern` demo):
 
 ```
   orders, with keys   LAPTOP-14 x1  ->  201   0.53s  confirmed as ord-5
@@ -225,7 +229,8 @@ reservation each key produced. A repeat of the same key gets the original
 reservation back (`Idempotent-Replayed: true`) and takes no more stock. The
 same key with a different SKU or quantity gets `422`.
 
-The demo runs a second orders on :8091 with `-no-idempotency-keys`. It then
+The demo on `02-retry-pattern` runs a second orders on :8091 with
+`-no-idempotency-keys`. It then
 sets `fail_after_rate` to 0.5 and places 5 orders through each one. A
 typical run (the second number varies from run to run):
 
@@ -254,15 +259,115 @@ compensating "release" call. Both are outside this lab.
 
 When inventory is down or stuck, every order now makes 4 calls instead of 1
 and waits for all of them. Across many callers, retries add load to a
-service that is already struggling. A circuit breaker, which stops calling
-for a while once failures pile up, is the usual answer.
+service that is already struggling. The circuit breaker below is the answer.
+
+## The circuit breaker pattern
+
+Timeouts and retries treat every order on its own. Each order finds out
+for itself that inventory is down, and pays 4 x 300 ms to do it. A circuit
+breaker remembers. After enough failures in a row it stops calling inventory
+for a while and answers at once instead. Callers get a fast `503`, and
+inventory gets a break to recover in.
+
+```
+           5 failures in a row               OpenFor has passed
+ closed ------------------------> open ------------------------> half-open
+   ^                               ^                                 |
+   |                               +------- trial call fails --------+
+   +------------------------------- trial call succeeds -------------+
+```
+
+- **Closed:** every call goes through. Consecutive failures are counted, and
+  any success resets the count to zero.
+- **Open:** every call is refused at once with `ErrCircuitOpen`. Nothing
+  reaches inventory.
+- **Half-open:** once `OpenFor` has passed, exactly one trial call goes
+  through, and everyone else is still refused. If the trial succeeds, the
+  circuit closes. If it fails, the circuit opens for another `OpenFor`.
+
+### Configuration
+
+The breaker has two settings, both passed in from outside as flags on
+orders:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-breaker-failures` | `5` | Consecutive inventory failures that open the circuit. `0` turns the breaker off |
+| `-breaker-open-for` | `5s` | How long the circuit stays open before it lets a trial call through |
+
+```sh
+go run ./cmd/orders -breaker-failures 5 -breaker-open-for 5s   # the defaults
+go run ./cmd/orders -breaker-failures 0                        # no breaker
+curl localhost:8090/healthz                                    # {"inventory_circuit":"closed",...}
+```
+
+In code, the same two settings are a `BreakerConfig`, passed to
+`NewBreaker` together with the function that decides what counts as a
+failure.
+
+### The decisions that matter
+
+1. **Count only what says inventory is unwell.**
+   [`IsInventoryFailure`](internal/orders/client.go) counts 5xx, 429,
+   timeouts and transport errors. A `409 out of stock` means inventory is
+   working fine. A `400` or `422` means our request was wrong. Neither
+   should open the circuit.
+2. **The breaker wraps each attempt, inside the retry loop.** Every attempt
+   counts towards the threshold. Once the circuit opens, `Retryable` treats
+   `ErrCircuitOpen` as final, so the remaining retries stop at once instead
+   of waiting through their backoff for an answer that is already known.
+3. **One trial call, not a flood.** In half-open, only one caller gets
+   through. If every waiting order were let through at once, a recovering
+   inventory would get the whole backlog at the worst possible moment.
+4. **A caller hanging up decides nothing.** If the incoming request is
+   cancelled, the call is not counted as a success or a failure. A trial
+   abandoned that way leaves the circuit half-open for the next caller.
+5. **Say what happened.** An open circuit is `503 Service Unavailable` with
+   `circuit open, next trial call in 2.4s`. That is different from `502`
+   (inventory failed) and `504` (inventory too slow): this time orders did
+   not even try.
+
+### What the demo shows
+
+`./demo.sh` runs orders with `-breaker-failures 5 -breaker-open-for 3s` on
+:8090, and a copy with `-breaker-failures 0` on :8091 for comparison.
+Inventory hangs, then recovers:
+
+| Scenario | What happens |
+|---|---|
+| 2. Inventory hangs, no breaker | 3 orders, 5.0 s, 12 calls reach inventory. Every order pays for 4 timeouts |
+| 3. Same, with the breaker | 6 orders, 2.75 s, 5 calls reach inventory. The circuit opens during order 2. Orders 3-6 get `503` in 0.00 s |
+| 4. 3 s later, still down | `open -> half-open`, one trial call times out, `half-open -> open` |
+| 5. Inventory recovers | Still `503` until the open period ends. Then the trial succeeds, `half-open -> closed`, orders flow |
+
+The state changes appear in the orders log:
+
+```
+  orders, breaker     LAPTOP-14 x1  ->  201   0.00s  confirmed as ord-2
+      orders              | inventory circuit open -> half-open
+      inventory           | POST /reservations -> 201 Created (0s)
+      orders              | inventory circuit half-open -> closed
+```
+
+### Kept simple on purpose
+
+- **Consecutive failures, not a failure rate.** Production breakers often
+  open when, say, 50% of the calls in the last 10 seconds failed, with a
+  minimum number of calls. "N in a row" is easier to reason about, and it
+  works well when failures come in bursts, as they do in an outage.
+- **One breaker per orders process.** Each instance of orders learns about
+  inventory on its own. Sharing that state between instances costs more
+  than it is worth for most systems.
+- **Recovery is noticed late.** An open circuit cannot see that inventory
+  came back. Orders keep getting `503` until the next trial call, at most
+  `-breaker-open-for` later. A shorter open period notices recovery sooner,
+  but checks a still-broken inventory more often.
 
 ## What is still missing
 
 1. ~~No timeout.~~ Done in `01-timeout-pattern`.
-2. ~~One attempt.~~ Done in this branch.
-3. **No memory of failure.** When inventory is down or stuck, every order
-   still makes four calls and waits for each to fail or time out.
+2. ~~One attempt.~~ Done in `02-retry-pattern`.
+3. ~~No memory of failure.~~ Done in this branch.
 4. **No limit on concurrency.** Timeouts cap how long each call can take,
    but not how many slow calls pile up in orders at once.
 5. **No fallback.** The only answer when inventory fails is `502` or `504`.
@@ -272,7 +377,7 @@ These choices from the baseline still hold:
 - **Business errors are separate from failures.** `404` and `409` become
   `ErrUnknownSKU` and `ErrOutOfStock`. Anything else becomes an
   `*UpstreamError`, a transport error or `ErrTimeout`. Only that second
-  group is retried, and only it should count against a circuit breaker.
+  group is retried, and only it counts against the circuit breaker.
 - **Cancellation propagates.** Orders passes `r.Context()` downstream. When a
   caller hangs up or a timeout fires, the inventory handler stops as well.
   The fault injector reads the request body before it sleeps, because Go's

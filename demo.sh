@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Retry pattern demo, on top of timeouts. Runs inventory plus two copies of
-# orders, one sending idempotency keys (:8090) and one not (:8091), makes
-# inventory flaky and slow, and prints one line per order followed by what
-# each service logged.
+# Circuit breaker demo, on top of timeouts and retries. Runs inventory plus two
+# copies of orders, one with a circuit breaker (:8090) and one without (:8091),
+# breaks inventory, then lets it recover. Prints one line per order followed
+# by what each service logged.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -18,26 +18,40 @@ trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
 # run <name> <command...>: start a service, prefixing its log lines with its name
 run() {
   local name=$1; shift
-  "$@" 2> >(awk -v n="$name" '{ sub(/^[0-9\/]+ [0-9:]+ /, ""); printf "      %-17s| %s\n", n, $0; fflush() }' >> "$log") &
+  "$@" 2> >(awk -v n="$name" '{ sub(/^[0-9\/]+ [0-9:]+ /, ""); printf "      %-20s| %s\n", n, $0; fflush() }' >> "$log") &
   pids+=($!)
 }
-run inventory         bin/inventory -addr :9001
-run orders            bin/orders -addr :8090 -inventory http://localhost:9001 -timeout 300ms
-run "orders (no keys)" bin/orders -addr :8091 -inventory http://localhost:9001 -timeout 300ms -no-idempotency-keys
+open_for=3
+run inventory             bin/inventory -addr :9001
+run orders                bin/orders -addr :8090 -inventory http://localhost:9001 -timeout 300ms \
+                            -breaker-failures 5 -breaker-open-for ${open_for}s
+run "orders (no breaker)" bin/orders -addr :8091 -inventory http://localhost:9001 -timeout 300ms \
+                            -breaker-failures 0
 sleep 1
 
 seen=$(wc -l < "$log")
+inventory_calls=0
 skip_logs() { sleep 0.1; seen=$(wc -l < "$log"); }
-show_logs() { sleep 0.1; tail -n +"$((seen + 1))" "$log"; seen=$(wc -l < "$log"); }
+show_logs() {
+  sleep 0.1
+  local new; new=$(tail -n +"$((seen + 1))" "$log")
+  [[ -n $new ]] && echo "$new"
+  inventory_calls=$((inventory_calls + $(grep -c 'inventory .*POST /reservations' <<<"$new" || true)))
+  seen=$(wc -l < "$log")
+}
 
-faults() { curl -s -o /dev/null -X PUT -d "$1" http://localhost:9001/admin/faults; skip_logs; }
-stock()  { curl -s http://localhost:9001/stock/"$1" | sed -E 's/.*"available":([0-9]+).*/\1/'; skip_logs; }
-header() { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; echo; }
+faults()  { curl -s -o /dev/null -X PUT -d "$1" http://localhost:9001/admin/faults; skip_logs; }
+circuit() { echo "  circuit is now: $(curl -s localhost:8090/healthz | sed -E 's/.*"inventory_circuit":"([^"]*)".*/\1/')"; }
+header()  { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; echo; }
+tally()   { # tally <label> <orders> <start seconds>
+  printf '  => %s: %d orders in %.2fs, %d calls reached inventory\n' "$1" "$2" "$(echo "$(now) - $3" | bc)" "$inventory_calls"
+}
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 
 # order <sku> <qty> [port]
 order() {
   local port=${3:-8090} label code t body detail
-  [[ $port == 8090 ]] && label="orders, with keys" || label="orders, no keys"
+  [[ $port == 8090 ]] && label="orders, breaker" || label="orders, no breaker"
   rm -f bin/body
   read -r code t < <(curl -s -o bin/body -w '%{http_code} %{time_total}\n' --max-time 10 \
     -H 'Content-Type: application/json' -d "{\"sku\":\"$1\",\"qty\":$2}" "http://localhost:$port/orders" || true)
@@ -50,44 +64,40 @@ order() {
   show_logs
 }
 
-header "1. Half of all inventory calls fail (503)" \
-  "Retries with backoff hide it: each order keeps trying until one attempt works."
-faults '{"fail_rate":0.5}'
-for _ in 1 2 3 4; do order LAPTOP-14 1; done
-
-header "2. Out of stock, while inventory is still flaky" \
-  "409 is an answer, not a failure. A 503 before it is retried; the 409 is not."
-order MONITOR-27 9
-
-header "3. Inventory always fails" \
-  "After 4 attempts orders stops and answers 502."
-faults '{"fail_rate":1}'
+header "1. Healthy" \
+  "Calls go through. Successes keep the failure count at zero, so the circuit stays closed."
 order LAPTOP-14 1
+circuit
 
-header "4. Inventory sometimes slow: up to 600ms, against a 300ms timeout" \
-  "An attempt that times out is abandoned on both sides and retried."
-faults '{"jitter":"600ms"}'
-for _ in 1 2 3 4; do order LAPTOP-14 1; done
-
-header "5. Inventory hangs: every call takes 30s" \
-  "Every attempt times out. 504 after 4 x 300ms plus backoff, not after 30s."
+header "2. Inventory hangs (every call takes 30s): WITHOUT a breaker" \
+  "Each order pays for 4 attempts x 300ms timeout, and inventory gets every one of them."
 faults '{"latency":"30s"}'
+inventory_calls=0; start=$(now)
+for _ in 1 2 3; do order LAPTOP-14 1 8091; done
+tally "no breaker" 3 "$start"
+
+header "3. Same outage, WITH the breaker (opens after 5 failures in a row)" \
+  "Order 1 uses 4 attempts. Order 2's first attempt is failure 5: the circuit opens and" \
+  "its retries stop. From then on orders get 503 at once and inventory is left alone."
+inventory_calls=0; start=$(now)
+for _ in 1 2 3 4 5 6; do order LAPTOP-14 1; done
+tally "breaker" 6 "$start"
+circuit
+
+header "4. ${open_for}s later, inventory is still down" \
+  "The circuit lets ONE trial call through (half-open). It times out, so the circuit opens again."
+sleep "$open_for"
 order LAPTOP-14 1
+order LAPTOP-14 1
+circuit
 
-header "6. Half of all responses lost AFTER inventory reserved the stock, WITH idempotency keys" \
-  "Retries resend the same key, so inventory replays the first reservation instead of making another."
+header "5. Inventory recovers" \
+  "Nothing changes until the open period ends: the breaker does not know yet." \
+  "Then the trial call succeeds, the circuit closes and orders flow again."
 faults '{}'
-before=$(stock PHONE-X)
-faults '{"fail_after_rate":0.5}'
-for _ in 1 2 3 4 5; do order PHONE-X 1 8090; done
-faults '{}'
-echo "  stock of PHONE-X: $before before, $(stock PHONE-X) after, for 5 orders."
-
-header "7. Same again, WITHOUT idempotency keys" \
-  "Every lost response that gets retried reserves the stock again."
-before=$(stock PHONE-X)
-faults '{"fail_after_rate":0.5}'
-for _ in 1 2 3 4 5; do order PHONE-X 1 8091; done
-faults '{}'
-echo "  stock of PHONE-X: $before before, $(stock PHONE-X) after, for 5 orders."
+order LAPTOP-14 1
+sleep "$open_for"
+order LAPTOP-14 1
+order LAPTOP-14 1
+circuit
 echo

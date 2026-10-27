@@ -261,3 +261,45 @@ func TestEveryAttemptTimesOutGives504(t *testing.T) {
 		t.Fatalf("got %d %v after %d calls, want 504 after 3", code, body, calls.Load())
 	}
 }
+
+// With the breaker, a dead inventory stops being called after a few failures,
+// and is called again once it has had OpenFor to recover.
+func TestBreakerStopsCallingDeadInventory(t *testing.T) {
+	inv, _, calls := flakyInventory(t, map[string]int{"A": 10}, 3, false)
+	breaker := NewBreaker(BreakerConfig{FailureThreshold: 3, OpenFor: 100 * time.Millisecond}, IsInventoryFailure, nil)
+	ord := httptest.NewServer((&Server{Inventory: &InventoryClient{
+		BaseURL: inv.URL, HTTP: inv.Client(), Timeout: 100 * time.Millisecond,
+		Retry: RetryPolicy{MaxAttempts: 1}, Breaker: breaker,
+	}}).Routes())
+	defer ord.Close()
+
+	for i := range 3 {
+		if code, _ := placeOrder(t, ord.URL, `{"sku":"A","qty":1}`); code != 502 {
+			t.Fatalf("order %d: got %d, want 502", i+1, code)
+		}
+	}
+	code, body := placeOrder(t, ord.URL, `{"sku":"A","qty":1}`)
+	if code != 503 || !strings.Contains(body["error"].(string), "circuit open") || calls.Load() != 3 {
+		t.Fatalf("got %d %v with %d inventory calls; want 503 circuit open, still 3 calls", code, body, calls.Load())
+	}
+
+	time.Sleep(150 * time.Millisecond) // inventory has recovered (flaky only for 3 calls)
+	if code, body := placeOrder(t, ord.URL, `{"sku":"A","qty":1}`); code != 201 || breaker.State() != Closed {
+		t.Fatalf("after OpenFor: got %d %v, state %v; want 201 and closed", code, body, breaker.State())
+	}
+}
+
+// Retries stop as soon as the circuit opens, instead of using up their attempts.
+func TestOpenCircuitStopsRetries(t *testing.T) {
+	inv, _, calls := flakyInventory(t, map[string]int{"A": 10}, 100, false)
+	breaker := NewBreaker(BreakerConfig{FailureThreshold: 2, OpenFor: time.Minute}, IsInventoryFailure, nil)
+	ord := httptest.NewServer((&Server{Inventory: &InventoryClient{
+		BaseURL: inv.URL, HTTP: inv.Client(), Timeout: 100 * time.Millisecond,
+		Retry: RetryPolicy{MaxAttempts: 4, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}, Breaker: breaker,
+	}}).Routes())
+	defer ord.Close()
+
+	if code, _ := placeOrder(t, ord.URL, `{"sku":"A","qty":1}`); code != 503 || calls.Load() != 2 {
+		t.Fatalf("got %d after %d inventory calls; want 503 after 2 (the third attempt hits the open circuit)", code, calls.Load())
+	}
+}

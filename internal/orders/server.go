@@ -21,7 +21,7 @@ type Order struct {
 
 // Server exposes order placement over HTTP.
 //
-//	GET  /healthz   always 200, does not touch inventory
+//	GET  /healthz   always 200, does not touch inventory; shows the circuit state
 //	POST /orders    {"sku": "...", "qty": n}
 type Server struct {
 	Inventory *InventoryClient
@@ -31,7 +31,11 @@ type Server struct {
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		circuit := "disabled"
+		if b := s.Inventory.Breaker; b != nil {
+			circuit = b.State().String()
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "inventory_circuit": circuit})
 	})
 	mux.HandleFunc("POST /orders", s.placeOrder)
 	return mux
@@ -60,6 +64,9 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrOutOfStock):
 		log.Printf("%s -> 409 out of stock (%v)", what, took)
 		writeError(w, http.StatusConflict, err)
+	case errors.Is(err, ErrCircuitOpen):
+		log.Printf("%s -> 503 not calling inventory: %v (%v)", what, err, took)
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("inventory unavailable: %w", err))
 	case r.Context().Err() != nil:
 		log.Printf("%s -> caller hung up after %v, nobody to answer", what, took)
 	case errors.Is(err, ErrTimeout):

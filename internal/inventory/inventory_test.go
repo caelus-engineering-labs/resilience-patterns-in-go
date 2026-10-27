@@ -241,3 +241,89 @@ func TestCallerDeadline(t *testing.T) {
 		t.Fatalf("stock %d, want 9: only the last request did any work", n)
 	}
 }
+
+func TestShedderAdmit(t *testing.T) {
+	s := NewShedder(ShedConfig{MaxQueue: 2, MaxQueueLow: 0})
+	cases := []struct {
+		priority string
+		waiting  int
+		allBusy  bool
+		want     bool
+	}{
+		{"", 5, false, true},    // a worker is free: never shed
+		{"low", 0, false, true}, // same for low priority
+		{"", 1, true, true},     // may wait: 1 < 2
+		{"", 2, true, false},    // queue full
+		{"low", 0, true, false}, // low priority never waits
+	}
+	for _, c := range cases {
+		if ok, why := s.Admit(c.priority, c.waiting, c.allBusy); ok != c.want {
+			t.Errorf("%+v: got %v (%s)", c, ok, why)
+		}
+	}
+	if ok, _ := NewShedder(ShedConfig{}).Admit("low", 100, true); !ok {
+		t.Error("shedding off must admit everything")
+	}
+}
+
+// 1 worker, 1 place in the queue. Of 3 requests at once, one is worked on,
+// one waits, and one is shed at once, marked as such, at no cost.
+func TestLoadSheddingEndToEnd(t *testing.T) {
+	store := NewStore(map[string]int{"A": 10})
+	srv := &Server{Store: store, Faults: NewFaults(FaultConfig{Latency: 150 * time.Millisecond, Workers: 1}),
+		Shedder: NewShedder(ShedConfig{MaxQueue: 1})}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	type result struct {
+		code int
+		shed string
+		took time.Duration
+	}
+	results := make(chan result, 3)
+	for i := range 3 {
+		go func() {
+			time.Sleep(time.Duration(i) * 20 * time.Millisecond) // arrive in order
+			start := time.Now()
+			resp, err := http.Post(ts.URL+"/reservations", "application/json", strings.NewReader(`{"sku":"A","qty":1}`))
+			if err != nil {
+				t.Error(err)
+				results <- result{}
+				return
+			}
+			resp.Body.Close()
+			results <- result{resp.StatusCode, resp.Header.Get(shedHeader), time.Since(start)}
+		}()
+	}
+	var created, shedFast int
+	for range 3 {
+		r := <-results
+		switch {
+		case r.code == 201:
+			created++
+		case r.code == 503 && r.shed == "true" && r.took < 50*time.Millisecond:
+			shedFast++
+		}
+	}
+	if created != 2 || shedFast != 1 {
+		t.Fatalf("%d created, %d shed quickly; want 2 and 1", created, shedFast)
+	}
+	if n, _ := store.Stock("A"); n != 8 {
+		t.Fatalf("stock %d, want 8", n)
+	}
+}
+
+func TestSheddingAdmin(t *testing.T) {
+	srv := &Server{Store: NewStore(nil), Faults: NewFaults(FaultConfig{})}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+	req, _ := http.NewRequest("PUT", ts.URL+"/admin/shedding", strings.NewReader(`{"max_queue":4,"max_queue_low":1}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := srv.Shedder.Get(); resp.StatusCode != 200 || got.MaxQueue != 4 || got.MaxQueueLow != 1 {
+		t.Fatalf("%d, config %+v", resp.StatusCode, got)
+	}
+}

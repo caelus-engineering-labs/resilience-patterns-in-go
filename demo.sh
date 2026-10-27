@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Deadline propagation demo. Runs inventory plus two copies of orders: one
-# with an 800ms deadline per order that it tells inventory about (:8090), and
-# one with neither, as before this branch (:8091). Both time out each attempt
-# at 300ms and retry up to 4 times. Then inventory gets into trouble twice.
+# Load shedding demo. Inventory has 4 workers at 100ms a request: 40 requests
+# a second at most. Orders arrive at 80 a second for 4 seconds, twice what
+# inventory can do, first without load shedding, then with it, then with
+# half of them marked as background work. Orders runs with its own bulkhead
+# turned off, so nothing on the caller's side holds the load back: inventory
+# has to protect itself.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 mkdir -p bin
 go build -o bin/inventory ./cmd/inventory
 go build -o bin/orders ./cmd/orders
+go build -o bin/loadgen ./cmd/loadgen
 
 log=bin/demo.log
 : > "$log"
@@ -19,66 +22,57 @@ trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
 # "<time><TAB><name> | <message>", so lines can be put back in time order.
 run() {
   local name=$1; shift
-  "$@" 2> >(awk -v n="$name" '{ t = $2; sub(/^[0-9\/]+ [0-9:.]+ /, ""); printf "%s\t      %-21s| %s\n", t, n, $0; fflush() }' >> "$log") &
+  "$@" 2> >(awk -v n="$name" '{ t = $2; sub(/^[0-9\/]+ [0-9:.]+ /, ""); printf "%s\t      %-10s| %s\n", t, n, $0; fflush() }' >> "$log") &
   pids+=($!)
 }
-# Breaker and fallback out of the way: this demo is about time alone.
-common=(-inventory http://localhost:9001 -timeout 300ms -rate-strategy none -fallback=false -breaker-failures 100)
-run inventory              bin/inventory -addr :9001
-run orders                 bin/orders -addr :8090 "${common[@]}" -deadline 800ms
-run "orders (no deadline)" bin/orders -addr :8091 "${common[@]}" -deadline 0 -propagate-deadline=false
+run inventory bin/inventory -addr :9001
+# No bulkhead, a lenient breaker and no fallback: this demo is about what
+# inventory does on its own. Timeouts, retries and deadlines stay on.
+run orders    bin/orders -addr :8090 -inventory http://localhost:9001 -timeout 300ms \
+                -bulkhead-max 0 -breaker-failures 1000 -fallback=false -rate-strategy none
 sleep 1
 
 seen=$(wc -l < "$log")
-# grab_logs: the log lines since last time, in time order, into $logs.
-grab_logs() { sleep 0.1; logs=$(tail -n +"$((seen + 1))" "$log" | sort -s -t $'\t' -k1,1 | cut -f2-); seen=$(wc -l < "$log"); }
-faults() { curl -s -o /dev/null -X PUT -d "$1" http://localhost:9001/admin/faults; grab_logs; }
-header() { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; echo; }
+grab_logs() { sleep 0.3; logs=$(tail -n +"$((seen + 1))" "$log" | sort -s -t $'\t' -k1,1 | cut -f2-); seen=$(wc -l < "$log"); }
+admin() { curl -s -o /dev/null -X PUT -d "$2" "http://localhost:9001/admin/$1"; grab_logs; }
+header() { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; }
 
-# order <port>: one order, one line, then its log lines and what it cost inventory
-order() {
-  local port=$1 label code t body
-  [[ $port == 8090 ]] && label="orders, 800ms deadline" || label="orders, no deadline"
-  read -r code t < <(curl -s -o bin/body -w '%{http_code} %{time_total}\n' --max-time 10 \
-    -H 'Content-Type: application/json' -d '{"sku":"PHONE-X","qty":1}' "http://localhost:$port/orders")
-  body=$(sed -nE 's/.*"(id|error)":"([^"]*)".*/\2/p' bin/body); rm -f bin/body
-  printf '  %-22s  ->  %s  %5.2fs  %s\n' "$label" "$code" "$t" "$body"
+# load [loadgen flags]: 80 orders a second for 4 seconds, then what inventory did
+load() {
+  bin/loadgen -rate 80 -for 4s "$@"
   grab_logs
-  # The breaker is only there to stay out of the way: leave out its counting.
-  grep -v -E 'inventory failure [0-9]+ of|failure count reset' <<<"$logs" || true
-  # Inventory time spent on requests that did not end in a reservation.
-  awk '/inventory .*POST \/reservations -> / && !/201 Created/ {
-         n++
-         if (match($0, /(after |\()[0-9.]+(ms|s)/)) {
-           v = substr($0, RSTART, RLENGTH); sub(/^(after |\()/, "", v)
-           ms = (v ~ /ms$/) ? v + 0 : v * 1000; wasted += ms
-         }
-       }
-       END { printf "      => inventory spent %.0fms on %d request(s) that reserved nothing\n", wasted, n }' <<<"$logs"
+  echo
+  awk '/inventory .*POST \/reservations/ {
+         if (/ -> 201/) ok++
+         else if (/ SHED /) shed++
+         else if (/ stopped:| -> abandoned/) gaveup++
+       } END {
+         printf "  inventory: %d reserved | %d shed on arrival, costing no worker time | %d abandoned in the queue or half-done\n", ok, shed, gaveup
+       }' <<<"$logs"
+  echo "  from inventory's log:"
+  { grep -E ' SHED ' <<<"$logs" | head -1; grep -E 'stopped:' <<<"$logs" | head -1; } || true
 }
 
-header "1. Healthy: inventory takes 100ms" \
-  "Both work. Each call from the deadline copy tells inventory how long it will wait" \
-  "(\"caller allowed 299ms\": this attempt's 300ms timeout, minus the time to send it)."
-faults '{"latency":"100ms"}'
-order 8091
-order 8090
+admin faults '{"latency":"100ms","workers":4}'
+admin shedding '{"max_queue":0}'
 
-header "2. Inventory gets stuck: every call hangs" \
-  "Without a deadline, an order can take 4 attempts x 300ms plus backoff, about 1.4s." \
-  "With one, it ends at 800ms, however many attempts that allows. The last attempt only" \
-  "gets what is left, and a retry is skipped if the deadline would pass before it starts." \
-  "Inventory stops on its own when each call's deadline passes, not only on a hang-up."
-faults '{"latency":"20ms","slow_rate":1,"slow_latency":"30s"}'
-order 8091
-order 8090
+header "1. WITHOUT load shedding: 80 orders a second for 4 seconds, against room for 40" \
+  "Every order joins inventory's queue, so the queue only grows. Soon every request waits" \
+  "longer than orders' 300ms timeout. It gives up, retries, and joins the back of the queue" \
+  "again. Inventory stays busy all the time, yet almost nothing it does arrives in time."
+load
 
-header "3. Inventory's work now takes 400ms, longer than any attempt allows (300ms)" \
-  "Without propagation, inventory cannot know. It works 300ms on each attempt until orders" \
-  "hangs up, 4 times, for nothing. With it, inventory sees the budget is too short and" \
-  "refuses at once. Orders does not retry that: the next try would have even less time."
-faults '{"latency":"400ms"}'
-order 8091
-order 8090
-faults '{}'
+sleep 2
+header "2. WITH load shedding: at most 4 may wait for a worker, the rest are refused at once" \
+  "The queue stays short, so whatever is accepted is done in time. The refusals (503," \
+  "X-Load-Shed) cost inventory nothing. Orders retries them after a jittered backoff, which" \
+  "spreads them out. Inventory now confirms about the 40 a second it has room for."
+admin shedding '{"max_queue":4,"max_queue_low":0}'
+load
+
+sleep 2
+header "3. The same, with half the orders marked as background work (X-Priority: low)" \
+  "Low priority may not wait at all: it gets a worker only if one is free right now. When" \
+  "inventory is full, background work is refused first, and customers keep the queue."
+load -low 0.5
 echo

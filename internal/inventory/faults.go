@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -97,6 +98,7 @@ type Faults struct {
 	mu      sync.RWMutex
 	cfg     FaultConfig
 	workers chan struct{} // one token per busy worker; nil when unlimited
+	waiting atomic.Int64  // requests queued for a worker right now
 }
 
 func NewFaults(cfg FaultConfig) *Faults {
@@ -135,11 +137,29 @@ func (f *Faults) Worker(ctx context.Context) (release func(), err error) {
 		return func() {}, nil
 	}
 	select {
+	case pool <- struct{}{}: // a worker was free
+		return func() { <-pool }, nil
+	default:
+	}
+	f.waiting.Add(1)
+	defer f.waiting.Add(-1)
+	select {
 	case pool <- struct{}{}:
 		return func() { <-pool }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// Waiting reports how many requests are queued for a worker right now.
+func (f *Faults) Waiting() int { return int(f.waiting.Load()) }
+
+// AllBusy reports whether every worker is taken, so a new request would wait.
+// Always false when there is no worker limit.
+func (f *Faults) AllBusy() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.workers != nil && len(f.workers) == cap(f.workers)
 }
 
 // Inject sleeps for the configured latency, then maybe fails. If the caller

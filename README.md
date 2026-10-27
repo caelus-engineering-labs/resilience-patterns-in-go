@@ -28,7 +28,8 @@ Each pattern builds on the one before it.
 | `05-rate-limiter` | Limit how often each client may place orders, with five strategies to choose from |
 | `06-fallback` | Accept orders as pending while inventory is unavailable, and reserve them later |
 | `07-hedged-requests` | Send another copy of a slow call and take the first answer |
-| `08-deadline-propagation` | A time budget per order, shared with inventory so it can refuse or stop work nobody will wait for (**this branch**) |
+| `08-deadline-propagation` | A time budget per order, shared with inventory so it can refuse or stop work nobody will wait for |
+| `09-load-shedding` | Inventory refuses work it has no room for, background work first, instead of letting a queue grow (**this branch**) |
 
 ## Layout
 
@@ -46,8 +47,10 @@ Each pattern builds on the one before it.
 | [internal/orders/hedge.go](internal/orders/hedge.go) | Hedging: another copy of a slow attempt, first answer wins, about 90 lines with comments |
 | [internal/orders/fallback.go](internal/orders/fallback.go) | The fallback: an in-memory order book, the pending queue and the reconciler |
 | [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses, and falls back to pending |
+| [internal/inventory/shedding.go](internal/inventory/shedding.go) | Inventory's load shedder and its admin endpoint |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
-| [demo.sh](demo.sh) | Puts inventory in trouble twice, and compares orders with an 800ms deadline it shares with inventory against orders with no deadline at all |
+| [cmd/loadgen](cmd/loadgen/main.go) | Sends orders at a steady rate and reports, second by second, how many were confirmed, shed or late |
+| [demo.sh](demo.sh) | Sends inventory twice the load it can handle, without load shedding, with it, and with half the load marked as background work |
 
 ## Run it
 
@@ -64,7 +67,8 @@ go run ./cmd/orders
 curl -d '{"sku":"LAPTOP-14","qty":2}' localhost:8090/orders
 ```
 
-Stock starts at `LAPTOP-14: 50`, `PHONE-X: 100`, `MONITOR-27: 5`, and resets
+Stock starts at `LAPTOP-14: 50`, `PHONE-X: 100`, `MONITOR-27: 5`, plus
+`PAPERCLIP: 1,000,000` so that load tests never run out, and resets
 when inventory restarts.
 
 ## API
@@ -81,10 +85,12 @@ when inventory restarts.
 
 | Request | Responses |
 |---|---|
-| `POST /reservations` `{"sku","qty"}`, optional `Idempotency-Key` and `X-Request-Timeout-Ms` headers | `201` reservation, `400`, `404`, `409`, `422` key reused for a different request, `503` injected failure, `504` with `X-Deadline-Exceeded: true` when the caller's deadline is too short or passed |
+| `POST /reservations` `{"sku","qty"}`, optional `Idempotency-Key`, `X-Request-Timeout-Ms` and `X-Priority: low` headers | `201` reservation, `400`, `404`, `409`, `422` key reused for a different request, `503` injected failure, `503` with `X-Load-Shed: true` and `Retry-After` when shedding load, `504` with `X-Deadline-Exceeded: true` when the caller's deadline is too short or passed |
 | `GET /stock/{sku}` | `200` `{"sku","available"}`, `404` |
 | `GET /admin/faults` | current fault config |
 | `PUT /admin/faults` | replace it |
+| `GET /admin/shedding` | current load shedding config |
+| `PUT /admin/shedding` | replace it, e.g. `{"max_queue":4,"max_queue_low":0}`; `max_queue` 0 turns shedding off |
 | `GET /healthz` | `200` |
 
 Faults apply only to `/reservations` and `/stock`, so health and admin
@@ -911,7 +917,7 @@ go run ./cmd/orders -deadline 0 -propagate-deadline=false   # as before this bra
 
 ### What the demo shows
 
-`./demo.sh` runs orders with `-deadline 800ms` on :8090, and a copy with
+The demo on `08-deadline-propagation` runs orders with `-deadline 800ms` on :8090, and a copy with
 `-deadline 0 -propagate-deadline=false` on :8091. Both time out each
 attempt at 300 ms and try up to 4 times. After each order the demo adds up
 how much time inventory spent on requests that reserved nothing.
@@ -940,6 +946,106 @@ orders    | PHONE-X x1 -> 504 out of time after 1ms: not enough time left before
   few milliseconds left, and inventory then refuses it. A floor such as
   "do not start an attempt with less than 50 ms left" would save that call.
 
+## The load shedding pattern
+
+Every pattern so far lives in orders, the caller. A well-behaved caller
+holds back: timeouts, a breaker, a bulkhead. But inventory cannot count on
+every caller being well-behaved, or on there being only one caller. When
+work arrives faster than it can be done for a while, inventory needs its
+own defence.
+
+Without one, inventory accepts everything into its queue. The queue only
+grows, so soon every request waits longer than its caller will. The caller
+gives up, retries, and joins the back of the queue again. Inventory stays
+fully busy, but almost nothing it finishes reaches anyone in time. This is
+called **congestion collapse**. Load shedding prevents it by refusing work
+it has no room for, at once and cheaply, so the work it does accept is done
+in time.
+
+```sh
+go run ./cmd/inventory -shed-queue 4 -shed-queue-low 0
+curl -X PUT -d '{"max_queue":4,"max_queue_low":0}' localhost:9001/admin/shedding   # or at runtime
+curl -X PUT -d '{"max_queue":0}'                   localhost:9001/admin/shedding   # off
+```
+
+| Setting | Flag | Meaning |
+|---|---|---|
+| `max_queue` | `-shed-queue` | Requests allowed to wait for a worker. A request that would make it longer gets `503` at once. `0` turns shedding off |
+| `max_queue_low` | `-shed-queue-low` | The same, for `X-Priority: low`. `0` means low priority never waits: it gets a worker only if one is free right now |
+
+### The decisions that matter
+
+1. **Shed on arrival, before any work.** The check comes before the
+   request joins the queue. A shed request costs a counter read and a short
+   response, and no worker time at all.
+2. **Shed by queue length, measured where it builds.** The signal is how
+   many requests are waiting for a worker, which is exactly what grows in a
+   collapse. A request is never shed while a worker is free.
+3. **Say it was shedding.** The `503` carries `X-Load-Shed: true` and
+   `Retry-After`. Orders turns that into `ErrShed`. It is retried, because
+   inventory is healthy, only full, and the jittered backoff spreads the
+   retries out. It does not count against the breaker, because a breaker
+   would add a 5-second blackout on top of a server that is already
+   protecting itself. It does trigger the fallback.
+4. **Priorities.** Requests marked `X-Priority: low` get a shorter queue,
+   so background work is shed before customer work. Orders passes on its
+   own caller's `X-Priority`, like the deadline, and the fallback
+   reconciler always sends `low`: nobody is waiting on the line for a
+   pending order.
+5. **It is not the rate limiter.** The rate limiter (`05-rate-limiter`)
+   counts each *client's* requests against an allowance, whatever the
+   server's state. Load shedding watches the *server's own* load, whoever
+   is asking. A service often needs both: one for fairness, the other for
+   survival.
+
+### What the demo shows
+
+`./demo.sh` gives inventory 4 workers at 100 ms per request, room for 40 a
+second. Orders runs with its own bulkhead off, so nothing on the caller's
+side holds the load back. [`cmd/loadgen`](cmd/loadgen/main.go) then sends
+80 orders a second for 4 seconds, twice the capacity, and reports what
+happened to them second by second:
+
+```
+1. WITHOUT load shedding
+    second   sent  confirmed   shed 503   late 504   other  median time
+    1          79         16          0         63       0  1.29s
+    2          80          0          0         80       0  1.36s
+    3          80          0          0         80       0  1.33s
+    4          80          0          0         80       0  1.36s
+    total     320         16          0        304       0  1.34s
+  inventory: 16 reserved | 0 shed on arrival | 1061 abandoned in the queue or half-done
+
+2. WITH load shedding (max_queue 4)
+    1          79         45         34          0       0  0.20s
+    2          80         42         38          0       0  0.20s
+    3          80         39         41          0       0  0.20s
+    4          80         43         37          0       0  0.20s
+    total     320        170        150          0       0  0.20s
+  inventory: 170 reserved | 768 shed on arrival, costing no worker time | 0 abandoned
+```
+
+Without shedding, inventory confirms 16 orders in 4 seconds, all of them in
+the first second, and spends the rest of the time on work nobody is waiting
+for. With shedding it confirms about the 40 a second it has room for, every
+second, in a fifth of the time. The rest get a quick, honest `503`.
+
+Step 3 sends the same load with half of it marked `X-Priority: low`:
+customer orders 161 confirmed of 172, background orders 5 of 148.
+
+### Kept simple on purpose
+
+- **A fixed queue limit.** Adaptive shedders watch how long requests have
+  been *waiting* rather than how many are waiting. CoDel, for example,
+  sheds once queueing delay stays above a target such as 5 ms. That adapts
+  by itself when the work gets slower or faster.
+- **Retry-After is fixed at 1 second, and orders ignores it.** Its retries
+  follow their own backoff. A better client would wait at least as long as
+  `Retry-After` asks.
+- **Shed retries still cost something.** In step 2, 320 orders made 768
+  shed attempts on top of 170 successful ones. Each is cheap, but a retry
+  budget in orders (retries at most, say, 10% of calls) would cut them down.
+
 ## What is done, and what is left
 
 1. ~~No timeout.~~ Done in `01-timeout-pattern`.
@@ -949,10 +1055,11 @@ orders    | PHONE-X x1 -> 504 out of time after 1ms: not enough time left before
 5. ~~No fallback.~~ Done in `06-fallback`.
 6. ~~No limit on callers.~~ Done in `05-rate-limiter`.
 7. ~~No answer to slow outliers.~~ Done in `07-hedged-requests`.
-8. ~~No overall time limit.~~ Done in this branch.
+8. ~~No overall time limit.~~ Done in `08-deadline-propagation`.
+9. ~~No defence inside inventory.~~ Done in this branch.
 
 Patterns not covered here, each of which would fit the same setup: retry
-budgets, load shedding inside inventory, and adaptive concurrency limits.
+budgets and adaptive concurrency limits.
 
 These choices from the baseline still hold:
 

@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -20,9 +21,16 @@ import (
 //	POST /reservations     {"sku": "...", "qty": n}, optional Idempotency-Key header
 //	GET  /admin/faults     current fault config
 //	PUT  /admin/faults     replace it, e.g. {"latency": "2s", "fail_rate": 0.5}
+//	GET  /admin/shedding   current load shedding config
+//	PUT  /admin/shedding   replace it, e.g. {"max_queue": 4, "max_queue_low": 1}
 type Server struct {
 	Store  *Store
 	Faults *Faults
+
+	// Shedder refuses requests when too many are already waiting for a
+	// worker. nil means off; PUT /admin/shedding can turn it on.
+	Shedder  *Shedder
+	shedOnce sync.Once
 }
 
 func (s *Server) Routes() http.Handler {
@@ -34,6 +42,8 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("POST /reservations", s.faulty(s.reserve))
 	mux.HandleFunc("GET /admin/faults", s.getFaults)
 	mux.HandleFunc("PUT /admin/faults", s.putFaults)
+	mux.HandleFunc("GET /admin/shedding", s.getShedding)
+	mux.HandleFunc("PUT /admin/shedding", s.putShedding)
 	return logRequests(mux)
 }
 
@@ -74,6 +84,16 @@ func (s *Server) faulty(next http.HandlerFunc) http.Handler {
 			log.Printf("%s %s stopped: the caller's deadline passed, nobody is waiting for this any more", r.Method, r.URL.Path)
 			refuseForDeadline(w, "the caller's deadline passed before the work was done")
 			return true
+		}
+
+		// Load shedding: refuse now, cheaply, rather than join a queue that is
+		// already too long. Checked before queueing, so a shed request costs
+		// no worker time at all.
+		priority := r.Header.Get(priorityHeader)
+		if ok, why := s.shedder().Admit(priority, s.Faults.Waiting(), s.Faults.AllBusy()); !ok {
+			log.Printf("%s %s SHED (%s priority): %s", r.Method, r.URL.Path, priorityName(priority), why)
+			shed(w, why)
+			return
 		}
 
 		release, err := s.Faults.Worker(r.Context()) // queue for a worker, if there is a limit

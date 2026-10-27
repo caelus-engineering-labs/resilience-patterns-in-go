@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -36,11 +37,32 @@ var (
 	ErrNoTimeLeft = errors.New("not enough time left before the deadline")
 )
 
-// Deadline propagation headers, shared with inventory.
+// ErrShed means inventory refused the call to protect itself: too many
+// requests were already waiting for it. It is healthy, just full. So this is
+// retried (after a backoff, by which time the queue may have drained), it
+// does not count against the breaker, and it does trigger the fallback.
+var ErrShed = errors.New("inventory is shedding load")
+
+// Headers shared with inventory.
 const (
 	timeoutHeader         = "X-Request-Timeout-Ms" // ms the caller will still wait
 	deadlineRefusedHeader = "X-Deadline-Exceeded"  // set on a 504 that was about the deadline
+	priorityHeader        = "X-Priority"           // "low" for work that can wait
+	shedHeader            = "X-Load-Shed"          // set on a 503 that was load shedding
 )
+
+type priorityKey struct{}
+
+// WithLowPriority marks every inventory call made with ctx as low priority,
+// so that an overloaded inventory sheds it before customer-facing work.
+func WithLowPriority(ctx context.Context) context.Context {
+	return context.WithValue(ctx, priorityKey{}, "low")
+}
+
+func priorityOf(ctx context.Context) string {
+	p, _ := ctx.Value(priorityKey{}).(string)
+	return p
+}
 
 // UpstreamError means inventory answered, but not with anything useful.
 type UpstreamError struct {
@@ -178,6 +200,9 @@ func (c *InventoryClient) call(ctx context.Context, key, sku string, qty int) (R
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
+	if p := priorityOf(ctx); p != "" {
+		req.Header.Set(priorityHeader, p)
+	}
 	if deadline, ok := ctx.Deadline(); ok && c.PropagateDeadline {
 		// The sooner of this attempt's timeout and the order's own deadline.
 		req.Header.Set(timeoutHeader, strconv.FormatInt(max(0, time.Until(deadline).Milliseconds()), 10))
@@ -208,6 +233,9 @@ func (c *InventoryClient) call(ctx context.Context, key, sku string, qty int) (R
 		if resp.StatusCode == http.StatusGatewayTimeout && resp.Header.Get(deadlineRefusedHeader) != "" {
 			return Reservation{}, fmt.Errorf("%w: inventory refused: %s", ErrNoTimeLeft, e.Error)
 		}
+		if resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get(shedHeader) != "" {
+			return Reservation{}, fmt.Errorf("%w (%s)", ErrShed, strings.TrimPrefix(e.Error, "inventory is shedding load: "))
+		}
 		return Reservation{}, &UpstreamError{Status: resp.StatusCode, Body: e.Error}
 	}
 }
@@ -222,7 +250,7 @@ func IsInventoryFailure(err error) bool {
 	}
 	if errors.Is(err, ErrUnknownSKU) || errors.Is(err, ErrOutOfStock) ||
 		errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) ||
-		errors.Is(err, ErrNoTimeLeft) || errors.Is(err, ErrDeadline) {
+		errors.Is(err, ErrNoTimeLeft) || errors.Is(err, ErrDeadline) || errors.Is(err, ErrShed) {
 		return false
 	}
 	var up *UpstreamError
@@ -241,7 +269,7 @@ func IsInventoryUnavailable(err error) bool {
 		return false
 	}
 	return errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) ||
-		errors.Is(err, ErrNoTimeLeft) || errors.Is(err, ErrDeadline) || IsInventoryFailure(err)
+		errors.Is(err, ErrNoTimeLeft) || errors.Is(err, ErrDeadline) || errors.Is(err, ErrShed) || IsInventoryFailure(err)
 }
 
 func newIdempotencyKey() string {

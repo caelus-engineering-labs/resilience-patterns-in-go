@@ -138,7 +138,9 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 	}
 
 	for i, o := range still {
-		res, err := s.Inventory.ReserveWithKey(ctx, o.key, o.SKU, o.Qty)
+		// Low priority: nobody is waiting on the line for a pending order, so
+		// an overloaded inventory should shed this before customer orders.
+		res, err := s.Inventory.ReserveWithKey(WithLowPriority(ctx), o.key, o.SKU, o.Qty)
 		waited := time.Since(o.acceptedAt).Round(time.Millisecond)
 		switch {
 		case err == nil:

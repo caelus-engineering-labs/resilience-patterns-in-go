@@ -28,7 +28,8 @@ type Order struct {
 //
 //	GET  /healthz       always 200, does not touch inventory; shows the circuit
 //	                    state, bulkhead slots in use and pending orders
-//	POST /orders        {"sku": "...", "qty": n}; rate limited per X-Client-ID
+//	POST /orders        {"sku": "...", "qty": n}; rate limited per X-Client-ID;
+//	                    X-Priority: low is passed on to inventory
 //	GET  /orders/{id}   the order and its status
 type Server struct {
 	Inventory *InventoryClient
@@ -89,6 +90,9 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	if r.Header.Get(priorityHeader) == "low" { // passed on, like the deadline
+		ctx = WithLowPriority(ctx)
+	}
 	if s.Deadline > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeoutCause(ctx, s.Deadline, ErrDeadline)
@@ -121,6 +125,9 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrDeadline), errors.Is(err, ErrNoTimeLeft):
 		log.Printf("%s -> 504 out of time after %v: %v", what, took, err)
 		writeError(w, http.StatusGatewayTimeout, err)
+	case errors.Is(err, ErrShed):
+		log.Printf("%s -> 503 inventory is shedding load after %v: %v", what, took, err)
+		writeError(w, http.StatusServiceUnavailable, err)
 	case errors.Is(err, ErrBulkheadFull):
 		log.Printf("%s -> 503 refused by the bulkhead, inventory not called: %v (%v)", what, err, took)
 		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("orders is at capacity for inventory calls: %w", err))

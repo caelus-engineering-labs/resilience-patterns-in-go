@@ -86,6 +86,8 @@ func (p RetryPolicy) backoff(attempt int) time.Duration {
 //   - Any other status, such as 400, 422 or 500, is treated as a bug and is
 //     not retried. Repeating a broken request only adds load.
 //   - Transport errors (connection refused or reset, a broken body) are retried.
+//   - Load shedding (ErrShed) is retried: inventory is healthy, only full,
+//     and the jittered backoff spreads the retries out.
 func Retryable(err error) bool {
 	if errors.Is(err, ErrUnknownSKU) || errors.Is(err, ErrOutOfStock) ||
 		errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) ||

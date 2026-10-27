@@ -46,10 +46,10 @@ type Reservation struct {
 // InventoryClient is the one place orders talks to inventory. Every
 // resilience pattern in this repo will be added here, around Reserve.
 //
-// Patterns so far, from the inside out: a timeout on every attempt, a circuit
-// breaker around every attempt, and retries with backoff made safe by
-// idempotency keys.
-// Still missing: a cap on how many calls can be in flight at once.
+// Patterns so far, from the inside out, for every attempt: a timeout, a
+// circuit breaker and a bulkhead; around all attempts, retries with backoff
+// made safe by idempotency keys.
+// Still missing: a fallback answer when inventory cannot be reached.
 type InventoryClient struct {
 	BaseURL string
 	HTTP    *http.Client
@@ -63,15 +63,23 @@ type InventoryClient struct {
 	// Breaker guards each attempt. nil means no breaker.
 	Breaker *Breaker
 
+	// Bulkhead caps attempts in flight at once. nil means no cap.
+	Bulkhead *Bulkhead
+
 	// DisableIdempotencyKeys stops sending the Idempotency-Key header. A
 	// retry can then reserve the same stock twice. It exists only so the
 	// demo can show that happening.
 	DisableIdempotencyKeys bool
 }
 
-// Reserve holds qty units of sku. Each attempt gets its own Timeout and goes
-// through the Breaker, and transient failures, timeouts included, are
-// retried. An open circuit is not retried: the answer would be the same. Every attempt sends the
+// Reserve holds qty units of sku. Each attempt first needs a Bulkhead slot,
+// then goes through the Breaker, and gets its own Timeout. Transient
+// failures, timeouts included, are retried. A full bulkhead or an open
+// circuit is not: retrying would only add to the problem.
+//
+// The bulkhead sits outside the breaker so that a call it refuses never
+// reaches the breaker. A refusal says nothing about inventory's health, so
+// it must neither reset the failure count nor decide a trial call. Every attempt sends the
 // same idempotency key, so inventory reserves at most once per call however
 // many attempts it takes, even when an attempt that timed out did the work.
 func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Reservation, error) {
@@ -81,10 +89,12 @@ func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Res
 	}
 	var res Reservation
 	err := c.Retry.Do(ctx, func() error {
-		return c.Breaker.Do(ctx, func() error {
-			var err error
-			res, err = c.reserveOnce(ctx, key, sku, qty)
-			return err
+		return c.Bulkhead.Do(ctx, func() error {
+			return c.Breaker.Do(ctx, func() error {
+				var err error
+				res, err = c.reserveOnce(ctx, key, sku, qty)
+				return err
+			})
 		})
 	})
 	return res, err
@@ -148,7 +158,8 @@ func (c *InventoryClient) call(ctx context.Context, key, sku string, qty int) (R
 // breaker. Business answers (404, 409) mean inventory is working fine, and
 // other 4xx mean our request was wrong, so neither counts.
 func IsInventoryFailure(err error) bool {
-	if errors.Is(err, ErrUnknownSKU) || errors.Is(err, ErrOutOfStock) || errors.Is(err, ErrCircuitOpen) {
+	if errors.Is(err, ErrUnknownSKU) || errors.Is(err, ErrOutOfStock) ||
+		errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) {
 		return false
 	}
 	var up *UpstreamError

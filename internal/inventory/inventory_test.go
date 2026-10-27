@@ -157,3 +157,45 @@ func TestFailAfterDoesTheWork(t *testing.T) {
 		t.Fatalf("stock %d, want 7", n)
 	}
 }
+
+// With 1 worker and 50ms per request, 3 requests at once take about 150ms:
+// they queue instead of running side by side.
+func TestWorkersQueueRequests(t *testing.T) {
+	srv := &Server{Store: NewStore(map[string]int{"A": 10}), Faults: NewFaults(FaultConfig{Latency: 50 * time.Millisecond, Workers: 1})}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Get(ts.URL + "/stock/A")
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	if took := time.Since(start); took < 140*time.Millisecond {
+		t.Fatalf("3 requests took %v with 1 worker, want about 150ms", took)
+	}
+}
+
+// A request that leaves while queued must give its place up, not hold a worker.
+func TestQueuedCallerLeavingFreesNothing(t *testing.T) {
+	f := NewFaults(FaultConfig{Workers: 1})
+	release, _ := f.Worker(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := f.Worker(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want deadline exceeded while queued", err)
+	}
+	release()
+	if r, err := f.Worker(context.Background()); err != nil {
+		t.Fatalf("worker not free after release: %v", err)
+	} else {
+		r()
+	}
+}

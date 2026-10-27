@@ -303,3 +303,42 @@ func TestOpenCircuitStopsRetries(t *testing.T) {
 		t.Fatalf("got %d after %d inventory calls; want 503 after 2 (the third attempt hits the open circuit)", code, calls.Load())
 	}
 }
+
+// A burst bigger than the bulkhead: the excess is refused at once without
+// calling inventory, is not retried, and does not count against the breaker.
+func TestBulkheadShedsABurst(t *testing.T) {
+	faults := inventory.NewFaults(inventory.FaultConfig{Latency: 200 * time.Millisecond})
+	var calls atomic.Int32
+	real := (&inventory.Server{Store: inventory.NewStore(map[string]int{"A": 100}), Faults: faults}).Routes()
+	inv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/reservations" {
+			calls.Add(1)
+		}
+		real.ServeHTTP(w, r)
+	}))
+	defer inv.Close()
+
+	breaker := NewBreaker(BreakerConfig{FailureThreshold: 1, OpenFor: time.Minute}, IsInventoryFailure, nil)
+	ord := httptest.NewServer((&Server{Inventory: &InventoryClient{
+		BaseURL: inv.URL, HTTP: inv.Client(), Timeout: time.Second,
+		Retry:    RetryPolicy{MaxAttempts: 4, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+		Breaker:  breaker,
+		Bulkhead: NewBulkhead(BulkheadConfig{MaxConcurrent: 2}),
+	}}).Routes())
+	defer ord.Close()
+
+	codes := make(chan int, 6)
+	for range 6 {
+		go func() { code, _ := placeOrder(t, ord.URL, `{"sku":"A","qty":1}`); codes <- code }()
+	}
+	got := map[int]int{}
+	for range 6 {
+		got[<-codes]++
+	}
+	if got[201] != 2 || got[503] != 4 || calls.Load() != 2 {
+		t.Fatalf("statuses %v with %d inventory calls; want 2x201, 4x503 and 2 calls", got, calls.Load())
+	}
+	if breaker.State() != Closed {
+		t.Fatalf("breaker %v, want closed: bulkhead refusals are not inventory failures", breaker.State())
+	}
+}

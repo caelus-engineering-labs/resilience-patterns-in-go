@@ -25,6 +25,11 @@ type FaultConfig struct {
 	// answering 503 anyway. To the caller it looks like any other failure,
 	// which is the trap: retrying it repeats work that already happened.
 	FailAfterRate float64
+
+	// Workers is how many requests inventory works on at once; the rest
+	// queue until a worker is free. 0 means no limit. With a limit, latency
+	// grows with load, the way a real service with a fixed pool behaves.
+	Workers int
 }
 
 // faultJSON is the wire form: durations as Go strings such as "250ms".
@@ -33,10 +38,11 @@ type faultJSON struct {
 	Jitter        string  `json:"jitter"`
 	FailRate      float64 `json:"fail_rate"`
 	FailAfterRate float64 `json:"fail_after_rate"`
+	Workers       int     `json:"workers"`
 }
 
 func (c FaultConfig) MarshalJSON() ([]byte, error) {
-	return json.Marshal(faultJSON{c.Latency.String(), c.Jitter.String(), c.FailRate, c.FailAfterRate})
+	return json.Marshal(faultJSON{c.Latency.String(), c.Jitter.String(), c.FailRate, c.FailAfterRate, c.Workers})
 }
 
 func (c *FaultConfig) UnmarshalJSON(b []byte) error {
@@ -59,7 +65,10 @@ func (c *FaultConfig) UnmarshalJSON(b []byte) error {
 	if j.FailRate < 0 || j.FailRate > 1 || j.FailAfterRate < 0 || j.FailAfterRate > 1 {
 		return errors.New("fail_rate and fail_after_rate must be between 0 and 1")
 	}
-	out.FailRate, out.FailAfterRate = j.FailRate, j.FailAfterRate
+	if j.Workers < 0 {
+		return errors.New("workers must be 0 (no limit) or more")
+	}
+	out.FailRate, out.FailAfterRate, out.Workers = j.FailRate, j.FailAfterRate, j.Workers
 	*c = out
 	return nil
 }
@@ -67,11 +76,16 @@ func (c *FaultConfig) UnmarshalJSON(b []byte) error {
 // Faults holds the current FaultConfig. It can be changed while the server is
 // running, which is what lets a demo break the service and then heal it.
 type Faults struct {
-	mu  sync.RWMutex
-	cfg FaultConfig
+	mu      sync.RWMutex
+	cfg     FaultConfig
+	workers chan struct{} // one token per busy worker; nil when unlimited
 }
 
-func NewFaults(cfg FaultConfig) *Faults { return &Faults{cfg: cfg} }
+func NewFaults(cfg FaultConfig) *Faults {
+	f := &Faults{}
+	f.Set(cfg)
+	return f
+}
 
 func (f *Faults) Get() FaultConfig {
 	f.mu.RLock()
@@ -82,7 +96,32 @@ func (f *Faults) Get() FaultConfig {
 func (f *Faults) Set(cfg FaultConfig) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.workers == nil || cfg.Workers != f.cfg.Workers {
+		// A new pool. Requests already holding a worker from the old one
+		// give it back there, so a resize never blocks or leaks.
+		f.workers = nil
+		if cfg.Workers > 0 {
+			f.workers = make(chan struct{}, cfg.Workers)
+		}
+	}
 	f.cfg = cfg
+}
+
+// Worker waits for a free worker and returns a func that frees it again.
+// It gives up with ctx.Err() if the caller leaves while still queued.
+func (f *Faults) Worker(ctx context.Context) (release func(), err error) {
+	f.mu.RLock()
+	pool := f.workers
+	f.mu.RUnlock()
+	if pool == nil {
+		return func() {}, nil
+	}
+	select {
+	case pool <- struct{}{}:
+		return func() { <-pool }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Inject sleeps for the configured latency, then maybe fails. If the caller

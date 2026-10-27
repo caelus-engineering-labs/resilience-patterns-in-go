@@ -47,6 +47,12 @@ func (s *Server) faulty(next http.HandlerFunc) http.Handler {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 
+		release, err := s.Faults.Worker(r.Context()) // queue for a worker, if there is a limit
+		if err != nil {
+			return // the caller gave up while queued
+		}
+		defer release()
+
 		if err := s.Faults.Inject(r.Context()); err != nil {
 			if errors.Is(err, ErrInjected) {
 				writeError(w, http.StatusServiceUnavailable, err)
@@ -119,8 +125,8 @@ func (s *Server) putFaults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Faults.Set(cfg)
-	log.Printf("faults now latency=%v jitter=%v fail_rate=%.2f fail_after_rate=%.2f",
-		cfg.Latency, cfg.Jitter, cfg.FailRate, cfg.FailAfterRate)
+	log.Printf("faults now latency=%v jitter=%v fail_rate=%.2f fail_after_rate=%.2f workers=%d",
+		cfg.Latency, cfg.Jitter, cfg.FailRate, cfg.FailAfterRate, cfg.Workers)
 	writeJSON(w, http.StatusOK, cfg)
 }
 

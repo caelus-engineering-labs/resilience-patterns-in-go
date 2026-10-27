@@ -21,7 +21,8 @@ type Order struct {
 
 // Server exposes order placement over HTTP.
 //
-//	GET  /healthz   always 200, does not touch inventory; shows the circuit state
+//	GET  /healthz   always 200, does not touch inventory; shows the circuit
+//	                state and how many bulkhead slots are in use
 //	POST /orders    {"sku": "...", "qty": n}
 type Server struct {
 	Inventory *InventoryClient
@@ -35,7 +36,11 @@ func (s *Server) Routes() http.Handler {
 		if b := s.Inventory.Breaker; b != nil {
 			circuit = b.State().String()
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "inventory_circuit": circuit})
+		inFlight := "no limit"
+		if b := s.Inventory.Bulkhead; b != nil {
+			inFlight = fmt.Sprintf("%d of %d", b.InFlight(), b.cfg.MaxConcurrent)
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "inventory_circuit": circuit, "inventory_in_flight": inFlight})
 	})
 	mux.HandleFunc("POST /orders", s.placeOrder)
 	return mux
@@ -64,6 +69,9 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrOutOfStock):
 		log.Printf("%s -> 409 out of stock (%v)", what, took)
 		writeError(w, http.StatusConflict, err)
+	case errors.Is(err, ErrBulkheadFull):
+		log.Printf("%s -> 503 refused by the bulkhead, inventory not called: %v (%v)", what, err, took)
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("orders is at capacity for inventory calls: %w", err))
 	case errors.Is(err, ErrCircuitOpen):
 		log.Printf("%s -> 503 refused by the breaker, inventory not called: %v (%v)", what, err, took)
 		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("inventory unavailable: %w", err))

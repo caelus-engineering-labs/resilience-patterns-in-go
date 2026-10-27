@@ -23,21 +23,23 @@ Each pattern builds on the one before it.
 | `main` | The two services, with no resilience at all |
 | `01-timeout-pattern` | A deadline on every call to inventory |
 | `02-retry-pattern` | Retries with exponential backoff and jitter, made safe by idempotency keys |
-| `03-circuit-breaker` | Stop calling inventory for a while once it keeps failing (**this branch**) |
+| `03-circuit-breaker` | Stop calling inventory for a while once it keeps failing |
+| `04-bulk-head` | Cap how many calls to inventory can be in flight at once (**this branch**) |
 
 ## Layout
 
 | Path | What it is |
 |---|---|
 | [internal/inventory/store.go](internal/inventory/store.go) | In-memory stock and reservations |
-| [internal/inventory/faults.go](internal/inventory/faults.go) | Fault injector: latency, jitter, failure rate, changeable while running |
+| [internal/inventory/faults.go](internal/inventory/faults.go) | Fault injector: latency, jitter, failure rates and a worker limit, changeable while running |
 | [internal/inventory/server.go](internal/inventory/server.go) | Inventory HTTP API, admin endpoint, one access-log line per request |
-| [internal/orders/client.go](internal/orders/client.go) | `InventoryClient`, where every resilience pattern is added. The timeout is in `reserveOnce`; `Reserve` wraps it in the breaker, then the retry loop |
+| [internal/orders/client.go](internal/orders/client.go) | `InventoryClient`, where every resilience pattern is added. The timeout is in `reserveOnce`; `Reserve` wraps it in the breaker, the bulkhead, then the retry loop |
 | [internal/orders/retry.go](internal/orders/retry.go) | `RetryPolicy` and `Retryable`: the retry pattern itself |
 | [internal/orders/breaker.go](internal/orders/breaker.go) | `Breaker`: the circuit breaker, about 150 lines with comments |
+| [internal/orders/bulkhead.go](internal/orders/bulkhead.go) | `Bulkhead`: a buffered channel used as a semaphore, about 60 lines |
 | [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
-| [demo.sh](demo.sh) | Starts inventory and two copies of orders (with and without a breaker), takes inventory down and brings it back, prints one line per order plus what each service logged |
+| [demo.sh](demo.sh) | Limits inventory to 4 workers, then sends a burst of 20 orders through orders with and without a bulkhead, and summarises each burst |
 
 ## Run it
 
@@ -63,8 +65,8 @@ when inventory restarts.
 
 | Request | Responses |
 |---|---|
-| `POST /orders` `{"sku","qty"}` | `201` order, `400` bad input, `404` unknown SKU, `409` out of stock, `502` inventory failed, `503` circuit open (inventory not called), `504` inventory too slow |
-| `GET /healthz` | `200` `{"status":"ok","inventory_circuit":"closed"}` (or `open`, `half-open`, `disabled`) |
+| `POST /orders` `{"sku","qty"}` | `201` order, `400` bad input, `404` unknown SKU, `409` out of stock, `502` inventory failed, `503` circuit open or bulkhead full (inventory not called), `504` inventory too slow |
+| `GET /healthz` | `200` `{"status":"ok","inventory_circuit":"closed","inventory_in_flight":"2 of 10"}`. The circuit can also be `open`, `half-open` or `disabled`; in flight is `no limit` without a bulkhead |
 
 **inventory**
 
@@ -81,19 +83,25 @@ routes keep working however broken the service is.
 
 ## Breaking inventory
 
-Startup flags set the initial faults: `-latency 20ms -jitter 10ms -fail-rate 0 -fail-after-rate 0`.
+Startup flags set the initial faults: `-latency 20ms -jitter 10ms -fail-rate 0 -fail-after-rate 0 -workers 0`.
 Change them while it runs:
 
 ```sh
 curl -X PUT -d '{"fail_rate":0.5}'                 localhost:9001/admin/faults  # half of all calls get a 503
 curl -X PUT -d '{"fail_after_rate":0.5}'           localhost:9001/admin/faults  # half do the work, then get a 503
 curl -X PUT -d '{"latency":"2s","jitter":"1s"}'    localhost:9001/admin/faults  # slow
+curl -X PUT -d '{"latency":"100ms","workers":4}'   localhost:9001/admin/faults  # 4 at a time, the rest queue
 curl -X PUT -d '{}'                                localhost:9001/admin/faults  # healthy again
 ```
 
 `fail_rate` fails before any work is done. `fail_after_rate` reserves the
 stock and then answers 503, which is what a lost response or a dropped
 connection looks like to the caller. The caller cannot tell the two apart.
+
+`workers` gives inventory a fixed pool, like a real service with a limited
+number of threads or database connections. Requests beyond the pool wait in
+a queue, so latency grows with load. A caller that gives up while queued
+leaves the queue.
 
 `PUT` replaces the whole config, so any field you leave out goes back to zero.
 Stopping the inventory process is the "down" case: orders gets connection
@@ -329,7 +337,7 @@ failure and a `log.Printf`-style function for the narration below.
 
 ### What the demo shows
 
-`./demo.sh` runs orders with `-breaker-failures 5 -breaker-open-for 3s` on
+The demo on `03-circuit-breaker` runs orders with `-breaker-failures 5 -breaker-open-for 3s` on
 :8090, and a copy with `-breaker-failures 0` on :8091 for comparison.
 Inventory hangs, then recovers:
 
@@ -359,7 +367,7 @@ A refused call shows up on the order's own line as `503 refused by the
 breaker, inventory not called`. `TestBreakerNarratesTheCycle` pins this
 wording down.
 
-In the demo, each order line also shows the circuit state *after* that
+In that demo, each order line also shows the circuit state *after* that
 order, and the log lines of both services follow it in time order (the
 services log with microsecond timestamps so the demo can sort them).
 Here is the outage reaching the threshold:
@@ -402,13 +410,108 @@ And recovery, a few seconds later:
   `-breaker-open-for` later. A shorter open period notices recovery sooner,
   but checks a still-broken inventory more often.
 
+## The bulkhead pattern
+
+A ship's hull is split into watertight compartments, called bulkheads, so
+one leak floods one compartment and not the whole ship. In software, a
+bulkhead gives each dependency a fixed budget of concurrent calls. However
+slow or busy that dependency gets, it can never hold more than its share of
+our goroutines and connections, and it is never sent more than that many
+requests at once.
+
+```sh
+go run ./cmd/orders -bulkhead-max 10 -bulkhead-wait 100ms   # the defaults
+go run ./cmd/orders -bulkhead-max 0                         # no bulkhead
+curl localhost:8090/healthz                                 # "inventory_in_flight":"3 of 10"
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-bulkhead-max` | `10` | Inventory calls allowed in flight at once. `0` turns the bulkhead off |
+| `-bulkhead-wait` | `100ms` | How long a call waits for a free slot before it is refused. `0` refuses at once |
+
+[`Bulkhead`](internal/orders/bulkhead.go) is a buffered channel used as a
+semaphore: sending a token takes a slot, receiving it back frees the slot.
+
+### Why it matters even in Go
+
+Goroutines are cheap, so orders itself will not run out of threads the way
+a thread-pool server would. The scarce resource is downstream. Inventory
+can only work on so many requests at once, and anything above that waits
+in its queue. Every caller in that queue is on the clock, so a burst turns
+into timeouts, timeouts turn into retries, and retries make the queue
+longer. Without a bulkhead, orders has no way to stop sending.
+
+### The decisions that matter
+
+1. **Size it to the dependency, not to the caller.** Inventory in the demo
+   has 4 workers, so the bulkhead has 4 slots. More slots than the
+   dependency can serve only moves the queue from orders to inventory,
+   where it costs timeouts instead of a fast refusal.
+2. **Wait a little, then refuse.** A short `-bulkhead-wait` absorbs small
+   bursts: a slot frees up every few milliseconds when calls are fast. A
+   long wait is just a queue under another name.
+3. **It wraps each attempt, outside the breaker.** The order of the layers,
+   from the outside in, is retry, bulkhead, breaker, timeout. A bulkhead
+   refusal never reaches the breaker. It says nothing about inventory's
+   health, so it must not reset the failure count or decide a trial call.
+   Retries wait for their backoff *without* holding a slot.
+4. **A full bulkhead is not retried.** It is a sign of overload, and
+   retrying overload makes it worse. Orders answers `503` with
+   `orders is at capacity for inventory calls`, which is different from
+   `circuit open` (inventory is unwell) and `504` (inventory too slow).
+
+### What the demo shows
+
+`./demo.sh` gives inventory 4 workers at 100 ms per request, which is 40
+requests a second. It then sends a burst of 20 orders at once through a
+copy of orders without a bulkhead (:8091), and then through one with
+`-bulkhead-max 4 -bulkhead-wait 250ms` (:8090). Both have the same 300 ms
+timeout, retries and breaker. Each burst ends with a summary:
+
+```
+  => orders, no bulkhead: 12 confirmed,  0 timed out (504),  8 refused by breaker,  0 refused by bulkhead
+                         20 calls reached inventory, 8 of them abandoned half-done (wasted work)
+                         slowest answer 0.35s, circuit now OPEN
+
+  => orders, bulkhead:   12 confirmed,  0 timed out (504),  0 refused by breaker,  8 refused by bulkhead
+                         12 calls reached inventory, 0 of them abandoned half-done (wasted work)
+                         slowest answer 0.31s, circuit now CLOSED
+```
+
+The same number of orders succeed. Inventory's capacity is the limit,
+and no pattern on the caller's side can raise it. What the bulkhead changes
+is everything around that limit:
+
+- **No wasted work.** Without it, 8 calls sat in inventory's queue until
+  orders gave up on them. Inventory spent workers on requests nobody was
+  waiting for any more.
+- **No false alarm.** Without it, those timeouts tripped the circuit
+  breaker. An overload looked like an outage, and the next ordinary order
+  (demo step 2) was refused for 5 seconds. With it, the breaker never saw a
+  failure and the next order went straight through (step 4).
+- **The right error.** The 8 extra orders are refused quickly, with an
+  error that says orders is at capacity, not that inventory is broken.
+
+### Kept simple on purpose
+
+- **One compartment.** Orders has one dependency, so it has one bulkhead.
+  A service that calls several dependencies gives each its own, which is
+  where the name really earns its keep: a slow payments service can then
+  use up the payments slots, but never the inventory ones.
+- **A fixed size.** Adaptive concurrency limits, which grow and shrink the
+  limit from observed latency, find the right size automatically. They are
+  also much harder to reason about.
+- **Per process.** Each orders instance has its own slots. With 3
+  instances of orders and a 4-slot bulkhead, inventory can still get 12
+  calls at once, so size it with the number of instances in mind.
+
 ## What is still missing
 
 1. ~~No timeout.~~ Done in `01-timeout-pattern`.
 2. ~~One attempt.~~ Done in `02-retry-pattern`.
-3. ~~No memory of failure.~~ Done in this branch.
-4. **No limit on concurrency.** Timeouts cap how long each call can take,
-   but not how many slow calls pile up in orders at once.
+3. ~~No memory of failure.~~ Done in `03-circuit-breaker`.
+4. ~~No limit on concurrency.~~ Done in this branch.
 5. **No fallback.** The only answer when inventory fails is `502` or `504`.
 
 These choices from the baseline still hold:

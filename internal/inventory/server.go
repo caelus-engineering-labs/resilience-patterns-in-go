@@ -1,0 +1,142 @@
+package inventory
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+// Server exposes the Store over HTTP.
+//
+//	GET  /healthz          always 200, never faulted
+//	GET  /stock/{sku}      units left
+//	POST /reservations     {"sku": "...", "qty": n}
+//	GET  /admin/faults     current fault config
+//	PUT  /admin/faults     replace it, e.g. {"latency": "2s", "fail_rate": 0.5}
+type Server struct {
+	Store  *Store
+	Faults *Faults
+}
+
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.Handle("GET /stock/{sku}", s.faulty(s.getStock))
+	mux.Handle("POST /reservations", s.faulty(s.reserve))
+	mux.HandleFunc("GET /admin/faults", s.getFaults)
+	mux.HandleFunc("PUT /admin/faults", s.putFaults)
+	return logRequests(mux)
+}
+
+// faulty runs the fault injector before the real handler. Admin and health
+// routes skip it so you can always fix a service you broke.
+func (s *Server) faulty(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// net/http only notices a caller hanging up once the request body has
+		// been read to EOF, so read it first or r.Context() never cancels.
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+
+		if err := s.Faults.Inject(r.Context()); err != nil {
+			if errors.Is(err, ErrInjected) {
+				writeError(w, http.StatusServiceUnavailable, err)
+			}
+			return // the caller hung up, nobody is listening
+		}
+		next(w, r)
+	})
+}
+
+func (s *Server) getStock(w http.ResponseWriter, r *http.Request) {
+	sku := r.PathValue("sku")
+	n, err := s.Store.Stock(sku)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sku": sku, "available": n})
+}
+
+func (s *Server) reserve(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SKU string `json:"sku"`
+		Qty int    `json:"qty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SKU == "" || req.Qty <= 0 {
+		writeError(w, http.StatusBadRequest, errors.New(`want {"sku": "...", "qty": n} with n > 0`))
+		return
+	}
+	res, err := s.Store.Reserve(req.SKU, req.Qty)
+	switch {
+	case errors.Is(err, ErrUnknownSKU):
+		writeError(w, http.StatusNotFound, err)
+	case errors.Is(err, ErrInsufficientStock):
+		writeError(w, http.StatusConflict, err)
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, err)
+	default:
+		writeJSON(w, http.StatusCreated, res)
+	}
+}
+
+func (s *Server) getFaults(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.Faults.Get())
+}
+
+func (s *Server) putFaults(w http.ResponseWriter, r *http.Request) {
+	var cfg FaultConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.Faults.Set(cfg)
+	log.Printf("faults now latency=%v jitter=%v fail_rate=%.2f", cfg.Latency, cfg.Jitter, cfg.FailRate)
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+// statusRecorder remembers the status code so the access log can print it.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// logRequests prints one line per request. In later patterns this is how you
+// see retries and short-circuits from the downstream side.
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		status := "---" // handler wrote nothing because the caller went away
+		if rec.status != 0 {
+			status = strconv.Itoa(rec.status)
+		}
+		log.Printf("%s %s -> %s (%v)", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond))
+	})
+}

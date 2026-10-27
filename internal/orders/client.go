@@ -49,7 +49,8 @@ type Reservation struct {
 // Patterns so far, from the inside out, for every attempt: a timeout, a
 // circuit breaker and a bulkhead; around all attempts, retries with backoff
 // made safe by idempotency keys.
-// Still missing: a fallback answer when inventory cannot be reached.
+// When all of that still ends without an answer, the fallback in fallback.go
+// takes over from the caller's side.
 type InventoryClient struct {
 	BaseURL string
 	HTTP    *http.Client
@@ -72,21 +73,33 @@ type InventoryClient struct {
 	DisableIdempotencyKeys bool
 }
 
-// Reserve holds qty units of sku. Each attempt first needs a Bulkhead slot,
-// then goes through the Breaker, and gets its own Timeout. Transient
+// NewKey returns a fresh idempotency key for one order, or "" when keys
+// are disabled.
+func (c *InventoryClient) NewKey() string {
+	if c.DisableIdempotencyKeys {
+		return ""
+	}
+	return newIdempotencyKey()
+}
+
+// Reserve holds qty units of sku, under a fresh idempotency key.
+func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Reservation, error) {
+	return c.ReserveWithKey(ctx, c.NewKey(), sku, qty)
+}
+
+// ReserveWithKey holds qty units of sku. Each attempt first needs a Bulkhead
+// slot, then goes through the Breaker, and gets its own Timeout. Transient
 // failures, timeouts included, are retried. A full bulkhead or an open
 // circuit is not: retrying would only add to the problem.
 //
 // The bulkhead sits outside the breaker so that a call it refuses never
 // reaches the breaker. A refusal says nothing about inventory's health, so
-// it must neither reset the failure count nor decide a trial call. Every attempt sends the
-// same idempotency key, so inventory reserves at most once per call however
-// many attempts it takes, even when an attempt that timed out did the work.
-func (c *InventoryClient) Reserve(ctx context.Context, sku string, qty int) (Reservation, error) {
-	var key string
-	if !c.DisableIdempotencyKeys {
-		key = newIdempotencyKey()
-	}
+// it must neither reset the failure count nor decide a trial call.
+//
+// Every attempt sends key. Calling again later with the same key, as the
+// fallback reconciler does, is just another retry: inventory reserves at most
+// once per key, even if an earlier attempt that seemed to fail did the work.
+func (c *InventoryClient) ReserveWithKey(ctx context.Context, key, sku string, qty int) (Reservation, error) {
 	var res Reservation
 	err := c.Retry.Do(ctx, func() error {
 		return c.Bulkhead.Do(ctx, func() error {
@@ -158,6 +171,9 @@ func (c *InventoryClient) call(ctx context.Context, key, sku string, qty int) (R
 // breaker. Business answers (404, 409) mean inventory is working fine, and
 // other 4xx mean our request was wrong, so neither counts.
 func IsInventoryFailure(err error) bool {
+	if err == nil {
+		return false
+	}
 	if errors.Is(err, ErrUnknownSKU) || errors.Is(err, ErrOutOfStock) ||
 		errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) {
 		return false
@@ -167,6 +183,17 @@ func IsInventoryFailure(err error) bool {
 		return up.Status >= 500 || up.Status == http.StatusTooManyRequests
 	}
 	return true
+}
+
+// IsInventoryUnavailable reports whether err means inventory could not give
+// an answer at all: it is failing, too slow, or we chose not to call it (open
+// circuit, full bulkhead). This is when the fallback applies. A business
+// answer (unknown SKU, out of stock) is an answer, and has no fallback.
+func IsInventoryUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrBulkheadFull) || IsInventoryFailure(err)
 }
 
 func newIdempotencyKey() string {

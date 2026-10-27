@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"net/http"
@@ -29,6 +30,11 @@ func main() {
 	flag.StringVar(&rate.Strategy, "rate-strategy", "token-bucket", "per-client rate limit on POST /orders: "+strings.Join(orders.Strategies, ", ")+", or none")
 	flag.IntVar(&rate.Limit, "rate-limit", 10, "requests allowed per client...")
 	flag.DurationVar(&rate.Window, "rate-window", time.Second, "...per this long")
+	var fallback orders.FallbackConfig
+	flag.BoolVar(&fallback.Enabled, "fallback", true, "accept orders as pending while inventory is unavailable, and reserve them later")
+	flag.IntVar(&fallback.MaxPending, "pending-max", 100, "pending orders held at once; beyond this, 503")
+	flag.DurationVar(&fallback.RetryEvery, "reconcile-every", 2*time.Second, "how often to retry pending orders")
+	flag.DurationVar(&fallback.GiveUpAfter, "pending-give-up", time.Minute, "a pending order not reserved by then fails")
 	noKeys := flag.Bool("no-idempotency-keys", false, "stop sending Idempotency-Key (unsafe, for the demo)")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds) // fine enough to order lines across services
@@ -52,7 +58,8 @@ func main() {
 		}
 	}
 	srv := &orders.Server{
-		Limiter: limiter,
+		Limiter:  limiter,
+		Fallback: fallback,
 		Inventory: &orders.InventoryClient{
 			BaseURL:                *inventoryURL,
 			HTTP:                   &http.Client{}, // no Client.Timeout: the per-attempt context deadline does the job
@@ -67,6 +74,11 @@ func main() {
 		*addr, *inventoryURL, *timeout, retry.MaxAttempts, retry.BaseDelay, retry.MaxDelay, !*noKeys)
 	if cb != nil {
 		log.Printf("circuit breaker: opens after %d failures in a row, stays open %v", breaker.FailureThreshold, breaker.OpenFor)
+	}
+	if fallback.Enabled {
+		go srv.Reconcile(context.Background())
+		log.Printf("fallback: orders accepted as pending while inventory is unavailable (at most %d), retried every %v, failed after %v",
+			fallback.MaxPending, fallback.RetryEvery, fallback.GiveUpAfter)
 	}
 	if limiter != nil {
 		log.Printf("rate limit: %s, %d requests per %v per client", rate.Strategy, rate.Limit, rate.Window)

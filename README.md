@@ -25,7 +25,8 @@ Each pattern builds on the one before it.
 | `02-retry-pattern` | Retries with exponential backoff and jitter, made safe by idempotency keys |
 | `03-circuit-breaker` | Stop calling inventory for a while once it keeps failing |
 | `04-bulk-head` | Cap how many calls to inventory can be in flight at once |
-| `05-rate-limiter` | Limit how often each client may place orders, with five strategies to choose from (**this branch**) |
+| `05-rate-limiter` | Limit how often each client may place orders, with five strategies to choose from |
+| `06-fallback` | Accept orders as pending while inventory is unavailable, and reserve them later (**this branch**) |
 
 ## Layout
 
@@ -40,16 +41,15 @@ Each pattern builds on the one before it.
 | [internal/orders/bulkhead.go](internal/orders/bulkhead.go) | `Bulkhead`: a buffered channel used as a semaphore, about 60 lines |
 | [internal/orders/ratelimit.go](internal/orders/ratelimit.go) | `Limiter` interface, `NewLimiter`, and the `RateLimit` middleware that answers 429 and logs every decision |
 | [internal/orders/ratelimit_strategies.go](internal/orders/ratelimit_strategies.go) | The five strategies, 40 to 65 lines each with comments |
-| [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses |
+| [internal/orders/fallback.go](internal/orders/fallback.go) | The fallback: an in-memory order book, the pending queue and the reconciler |
+| [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses, and falls back to pending |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
-| [demo.sh](demo.sh) | `./demo.sh <strategy>` or `./demo.sh all`: sends five traffic shapes at orders and shows every rate limit decision |
+| [demo.sh](demo.sh) | Takes inventory down and brings it back, with and without the fallback, and follows the pending orders to their final status |
 
 ## Run it
 
 ```sh
-./demo.sh                  # token-bucket
-./demo.sh fixed-window     # or sliding-log, sliding-window, token-bucket, leaky-bucket
-./demo.sh all              # all five, one after another
+./demo.sh
 go test -race ./...
 ```
 
@@ -70,8 +70,9 @@ when inventory restarts.
 
 | Request | Responses |
 |---|---|
-| `POST /orders` `{"sku","qty"}`, optional `X-Client-ID` header | `201` order, `429` rate limited (with `Retry-After`), `400` bad input, `404` unknown SKU, `409` out of stock, `502` inventory failed, `503` circuit open or bulkhead full (inventory not called), `504` inventory too slow |
-| `GET /healthz` | `200` `{"status":"ok","inventory_circuit":"closed","inventory_in_flight":"2 of 10"}`. The circuit can also be `open`, `half-open` or `disabled`; in flight is `no limit` without a bulkhead |
+| `POST /orders` `{"sku","qty"}`, optional `X-Client-ID` header | `201` order confirmed, `202` order pending (inventory unavailable; `Location: /orders/{id}`), `429` rate limited (with `Retry-After`), `400` bad input, `404` unknown SKU, `409` out of stock, `502` inventory failed, `503` circuit open or bulkhead full (inventory not called), `504` inventory too slow. With the fallback on, 502, 503 and 504 become `202` until the pending queue is full |
+| `GET /orders/{id}` | `200` the order, with `status` `confirmed`, `pending`, `rejected` or `failed`, and a `reason` for the last three. `404` if there is no such order |
+| `GET /healthz` | `200` `{"status":"ok","inventory_circuit":"closed","inventory_in_flight":"2 of 10","pending_orders":0}`. The circuit can also be `open`, `half-open` or `disabled`; in flight is `no limit` without a bulkhead |
 
 **inventory**
 
@@ -588,8 +589,8 @@ that tells the strategies apart:
 
 ### The demo
 
-`./demo.sh <strategy>` runs orders with a limit of 5 per second per client,
-then:
+On `05-rate-limiter`, `./demo.sh <strategy>` runs orders with a limit of 5
+per second per client, then:
 
 1. **A burst of 8 at once.** 5 allowed, 3 refused. With `leaky-bucket`,
    the 5 are spread out 200 ms apart instead.
@@ -602,8 +603,8 @@ then:
 5. **Retry-After.** alice gets a 429, waits as long as `Retry-After` says,
    and her retry is allowed.
 
-`./demo.sh all` runs the five strategies back to back, which takes about
-a minute and a half.
+`./demo.sh all` on that branch runs the five strategies back to back, which
+takes about a minute and a half.
 
 ### The decisions that matter
 
@@ -632,14 +633,122 @@ a minute and a half.
   per-endpoint limits, and the `RateLimit-*` headers that tell clients how
   much allowance they have left before they hit the limit.
 
-## What is still missing
+## The fallback pattern
+
+Every pattern so far decides how and when orders *gives up* on inventory.
+None of them gives the customer anything better than an error. A fallback
+answers the question "and then what?": when the real answer is not
+available, give a useful lesser one instead of none.
+
+For a read, the usual fallback is a cached or default value. Placing an
+order is a write, and the fallback here is the store-and-forward one most
+shops use: **accept the order now, reserve the stock later.**
+
+```
+inventory answers           ->  201 CONFIRMED                (as before)
+inventory says no           ->  404 / 409                    (an answer: no fallback)
+inventory unavailable       ->  202 PENDING, Location: /orders/ord-7
+   ... reconciler retries every few seconds ...
+      reserved              ->  PENDING -> CONFIRMED
+      out of stock after all->  PENDING -> REJECTED
+      still down after N s  ->  PENDING -> FAILED
+```
+
+```sh
+go run ./cmd/orders -fallback -pending-max 100 -reconcile-every 2s -pending-give-up 1m   # the defaults
+go run ./cmd/orders -fallback=false                                                     # errors, as before
+curl localhost:8090/orders/ord-7                                                        # where is my order?
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-fallback` | `true` | Accept orders as pending while inventory is unavailable |
+| `-pending-max` | `100` | Pending orders held at once. Beyond this, orders answers `503` again |
+| `-reconcile-every` | `2s` | How often the reconciler retries pending orders |
+| `-pending-give-up` | `1m` | A pending order not reserved by then is `failed` |
+
+### The decisions that matter
+
+1. **Fall back only when there is no answer.**
+   [`IsInventoryUnavailable`](internal/orders/client.go) covers an open
+   circuit, a full bulkhead, timeouts, 5xx and transport errors. "Out of
+   stock" and "unknown SKU" are answers. Accepting those as pending would
+   only postpone the same "no".
+2. **Be honest about what was promised.** `202 Accepted` and
+   `"status":"pending"` say "we have your order", not "we have your stock".
+   A pending order can still be `rejected` once inventory answers, and the
+   demo shows exactly that. Whether that risk is acceptable is a business
+   decision. A shop might allow it for small orders only, for example.
+3. **Keep the order's idempotency key.** Each order gets one key, used by
+   every attempt: the retries during the original request and every
+   reconciler attempt after it. If an attempt that looked like a failure
+   had in fact reserved the stock, the reconciler gets that reservation
+   back instead of making a second one (`TestReconcilerReusesTheOrdersKey`).
+4. **The reconciler is a polite client.** It goes through the same retry,
+   bulkhead and breaker as everything else. It works oldest first, and
+   stops a round at the first order that finds inventory still
+   unavailable, so a round costs one call, or none while the circuit is
+   open. Its call after an outage is usually the breaker's trial call.
+5. **The fallback has limits too.** At most `-pending-max` orders wait at
+   once, and each waits at most `-pending-give-up`. Without those limits, a
+   long outage turns into an unbounded backlog of promises nobody can keep.
+
+### Reading the log
+
+```
+PHONE-X x1 -> 202 ord-2 PENDING: inventory unavailable (circuit open, next trial call in 1.841s). 1 order(s) pending (212ms)
+reconciler: inventory still unavailable (circuit open, next trial call in 1.319s). 3 order(s) stay PENDING, next try in 1s
+circuit OPEN -> HALF-OPEN: 2s is up, letting one trial call through to see if inventory is back
+circuit HALF-OPEN -> CLOSED: trial call succeeded, inventory is back. Calls flow normally again
+order ord-2 PENDING -> CONFIRMED: reserved res-2, 5.523s after it was accepted
+order ord-3 PENDING -> CONFIRMED: reserved res-3, 5.303s after it was accepted
+order ord-4 PENDING -> REJECTED: out of stock (inventory answered 5.107s after it was accepted)
+order ord-5 PENDING -> FAILED: inventory did not come back within 10s
+```
+
+### What the demo shows
+
+`./demo.sh` runs orders with the fallback on :8090 (reconciling every 1s,
+giving up after 10s), and a copy with `-fallback=false` on :8091:
+
+| Step | Inventory | Without the fallback | With it |
+|---|---|---|---|
+| 1 | healthy | | `201 CONFIRMED` |
+| 2 | every call fails | `503 circuit open` | `202 PENDING` for 3 orders, one of them asking for 9 of the 5 monitors |
+| 3 | still down | | the reconciler tries every second and stops at the first refusal |
+| 4 | recovers | | the trial call closes the circuit; 2 orders `CONFIRMED`, the 9 monitors `REJECTED: out of stock` |
+| 5 | down for longer than 10s | | `202 PENDING`, then `FAILED: inventory did not come back within 10s` |
+
+After steps 2, 4 and 5, the demo asks `GET /orders/{id}` for each order's
+status.
+
+### Kept simple on purpose
+
+- **Pending orders live in memory.** A restart of orders loses them, and
+  every promise with them. A real store-and-forward writes them to a
+  database or a queue before answering `202`.
+- **New orders can overtake pending ones.** Once inventory is back, a
+  brand-new order may reserve the last unit before the reconciler gets to
+  an older pending order for it. Strict first-come-first-served would send
+  new orders to the back of the queue while any are pending.
+- **The customer has to ask.** `GET /orders/{id}` tells them where their
+  order stands. A real system would notify them by email or webhook when it
+  settles.
+
+## What is done, and what is left
 
 1. ~~No timeout.~~ Done in `01-timeout-pattern`.
 2. ~~One attempt.~~ Done in `02-retry-pattern`.
 3. ~~No memory of failure.~~ Done in `03-circuit-breaker`.
 4. ~~No limit on concurrency.~~ Done in `04-bulk-head`.
-5. **No fallback.** The only answer when inventory fails is `502` or `504`.
-6. ~~No limit on callers.~~ Done in this branch.
+5. ~~No fallback.~~ Done in this branch.
+6. ~~No limit on callers.~~ Done in `05-rate-limiter`.
+
+Patterns not covered here, each of which would fit the same setup: hedged
+requests (send a second copy when the first is slow), deadline propagation
+(tell inventory how long orders will wait, and cap the total time across
+retries), retry budgets, load shedding inside inventory, and adaptive
+concurrency limits.
 
 These choices from the baseline still hold:
 

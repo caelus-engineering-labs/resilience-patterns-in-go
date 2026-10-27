@@ -71,7 +71,7 @@ func (c *InventoryClient) reserveOnce(ctx context.Context, sku string, qty int) 
 	}
 	res, err := c.call(ctx, sku, qty)
 	if err != nil && errors.Is(context.Cause(ctx), ErrTimeout) {
-		return Reservation{}, fmt.Errorf("no answer within %v: %w", c.Timeout, ErrTimeout)
+		return Reservation{}, fmt.Errorf("%w: no answer within %v", ErrTimeout, c.Timeout)
 	}
 	return res, err
 }

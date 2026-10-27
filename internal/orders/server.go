@@ -51,16 +51,22 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 	res, err := s.Inventory.Reserve(r.Context(), req.SKU, req.Qty)
 	took := time.Since(start).Round(time.Millisecond)
 
+	// One log line per order: what was asked, what we answered, how long it took.
+	what := fmt.Sprintf("%s x%d", req.SKU, req.Qty)
 	switch {
 	case errors.Is(err, ErrUnknownSKU):
+		log.Printf("%s -> 404 unknown sku (%v)", what, took)
 		writeError(w, http.StatusNotFound, err)
 	case errors.Is(err, ErrOutOfStock):
+		log.Printf("%s -> 409 out of stock (%v)", what, took)
 		writeError(w, http.StatusConflict, err)
+	case r.Context().Err() != nil:
+		log.Printf("%s -> caller hung up after %v, nobody to answer", what, took)
 	case errors.Is(err, ErrTimeout):
-		log.Printf("order %s x%d timed out after %v: %v", req.SKU, req.Qty, took, err)
+		log.Printf("%s -> 504 gave up after %v: %v", what, took, err)
 		writeError(w, http.StatusGatewayTimeout, err)
 	case err != nil:
-		log.Printf("order %s x%d failed after %v: %v", req.SKU, req.Qty, took, err)
+		log.Printf("%s -> 502 failed after %v: %v", what, took, err)
 		writeError(w, http.StatusBadGateway, fmt.Errorf("inventory unavailable: %w", err))
 	default:
 		o := Order{
@@ -70,7 +76,7 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 			ReservationID: res.ID,
 			Status:        "confirmed",
 		}
-		log.Printf("order %s confirmed: %s x%d in %v", o.ID, o.SKU, o.Qty, took)
+		log.Printf("%s -> 201 %s confirmed in %v", what, o.ID, took)
 		writeJSON(w, http.StatusCreated, o)
 	}
 }

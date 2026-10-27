@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strconv"
 	"time"
 )
 
@@ -133,10 +132,11 @@ func logRequests(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
-		status := "---" // handler wrote nothing because the caller went away
-		if rec.status != 0 {
-			status = strconv.Itoa(rec.status)
+		took := time.Since(start).Round(time.Millisecond)
+		if rec.status == 0 { // handler wrote nothing because the caller went away
+			log.Printf("%s %s -> abandoned after %v, caller hung up", r.Method, r.URL.Path, took)
+			return
 		}
-		log.Printf("%s %s -> %s (%v)", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond))
+		log.Printf("%s %s -> %d %s (%v)", r.Method, r.URL.Path, rec.status, http.StatusText(rec.status), took)
 	})
 }

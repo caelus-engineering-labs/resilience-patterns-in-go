@@ -34,7 +34,7 @@ Each pattern builds on the one before it.
 | [internal/orders/client.go](internal/orders/client.go) | `InventoryClient`, where every resilience pattern is added. The timeout is in `reserveOnce` |
 | [internal/orders/server.go](internal/orders/server.go) | Orders HTTP API that maps inventory answers to HTTP statuses |
 | [cmd/inventory](cmd/inventory/main.go), [cmd/orders](cmd/orders/main.go) | Binaries |
-| [demo.sh](demo.sh) | Starts both services, then makes inventory slow in a few ways |
+| [demo.sh](demo.sh) | Starts inventory and orders with and without a timeout, makes inventory slow in a few ways, prints one line per order plus what each service logged |
 
 ## Run it
 
@@ -131,17 +131,36 @@ The decisions that matter:
 4. **Giving up reaches the other side.** When the deadline passes, the
    HTTP client closes the connection, inventory's `r.Context()` is
    cancelled, and its handler stops. In the inventory log that is
-   `POST /reservations -> --- (501ms)`. Without this, a timeout only hides
+   `POST /reservations -> abandoned after 501ms, caller hung up`. Without
+   this, a timeout only hides
    the work. Inventory would keep doing it for nobody.
 
-What the demo shows:
+### What the demo shows
+
+`./demo.sh` runs a second copy of orders with `-timeout 0` on :8091 for
+comparison. Each order prints one line (which orders, what was ordered, the
+status, how long it took) followed by what each service logged for it:
 
 ```
-healthy                       201 in ~30 ms
-latency 30s                   504 at 500 ms, inventory stops too, stock unchanged
-latency 100ms + jitter 800ms  most orders 201, the slowest ones 504
-fail_rate 1                   502 at once, because a timeout does nothing for errors
+== 2. Inventory hangs: every call takes 30s ==
+
+  orders, no timeout      LAPTOP-14 x1  ->  ---   3.00s  still waiting, curl gave up
+      orders (no timeout) | LAPTOP-14 x1 -> caller hung up after 3.003s, nobody to answer
+      inventory           | POST /reservations -> abandoned after 3s, caller hung up
+  orders, 500ms timeout   LAPTOP-14 x1  ->  504   0.51s  inventory timed out: no answer within 500ms
+      inventory           | POST /reservations -> abandoned after 501ms, caller hung up
+      orders              | LAPTOP-14 x1 -> 504 gave up after 502ms: inventory timed out: no answer within 500ms
+  stock of LAPTOP-14: 49 before, 49 after. The abandoned calls reserved nothing.
 ```
+
+The four scenarios:
+
+| Scenario | Inventory | Result |
+|---|---|---|
+| 1. Healthy | 20-30 ms | `201`, the timeout changes nothing |
+| 2. Hangs | 30 s | without a timeout: still waiting when curl quits at 3 s. With one: `504` at 500 ms, and inventory stops too |
+| 3. Sometimes slow | 50 ms + up to 700 ms | most orders `201`, the slow ones `504`, and no answer takes much more than 500 ms |
+| 4. Fails fast | `503` at once | `502` at once: a timeout does nothing for errors |
 
 ### A timeout is an unknown outcome
 

@@ -52,11 +52,9 @@ now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 
 label_for() { [[ $1 == 8090 ]] && echo "orders, bulkhead" || echo "orders, no bulkhead"; }
 
-# one <port> <idx>: place one order and print a single line for it
-one() {
-  local port=$1 idx=$2 code t body detail
-  read -r code t < <(curl -s -o "bin/body.$port.$idx" -w '%{http_code} %{time_total}\n' --max-time 10 \
-    -H 'Content-Type: application/json' -d '{"sku":"LAPTOP-14","qty":1}' "http://localhost:$port/orders" || true)
+# report <port> <idx> <code> <time>: print a single line for an order placed
+report() {
+  local port=$1 idx=$2 code=$3 t=$4 body detail
   body=$(cat "bin/body.$port.$idx" 2>/dev/null || true); rm -f "bin/body.$port.$idx"
   case $code in
     201) detail="confirmed as $(sed -E 's/.*"id":"([^"]*)".*/\1/' <<<"$body")" ;;
@@ -65,11 +63,26 @@ one() {
   printf '  %-19s  #%-2s  ->  %-3s  %5.2fs  %s\n' "$(label_for "$port")" "$idx" "$code" "$t" "$detail"
 }
 
-# burst <port> <n>: n orders at the same moment, then a summary
+# one <port> <idx>: place one order and print a single line for it
+one() {
+  local port=$1 idx=$2 code t
+  read -r code t < <(curl -s -o "bin/body.$port.$idx" -w '%{http_code} %{time_total}\n' --max-time 10 \
+    -H 'Content-Type: application/json' -d '{"sku":"LAPTOP-14","qty":1}' "http://localhost:$port/orders" || true)
+  report "$port" "$idx" "$code" "$t"
+}
+
+# burst <port> <n>: n orders at the same moment, then a summary.
+# One curl sends them all in parallel (-Z; ?n=[1-n] makes n requests, #1 is n).
+# n curls started from the shell would not do: Git Bash on Windows starts
+# processes so slowly that they arrive one after another, and nothing queues.
 burst() {
-  local port=$1 n=$2 out start
-  out=$(for i in $(seq 1 "$n"); do one "$port" "$i" & done; wait)
-  sort -t'#' -k2 -n <<<"$out"
+  local port=$1 n=$2 out
+  out=$({ curl -s -Z --parallel-immediate --parallel-max "$n" --max-time 10 \
+      -o "bin/body.$port.#1" -w '%{url} %{http_code} %{time_total}\n' \
+      -H 'Content-Type: application/json' -d '{"sku":"LAPTOP-14","qty":1}' \
+      "http://localhost:$port/orders?n=[1-$n]" || true; } |
+    while read -r url code t; do report "$port" "${url##*=}" "$code" "$t"; done | sort -t'#' -k2 -n)
+  echo "$out"
   sleep 0.5   # let abandoned calls finish logging
   local new; new=$(tail -n +"$((seen + 1))" "$log" | sort -s -t $'\t' -k1,1 | cut -f2-); seen=$(wc -l < "$log")
   echo

@@ -1,0 +1,2 @@
+# Bash scripts must keep LF endings even where core.autocrlf is on (Git for Windows).
+*.sh text eol=lf

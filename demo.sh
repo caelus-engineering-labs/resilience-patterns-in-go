@@ -6,6 +6,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Windows' curl ends its output lines with \r\n, and a stray \r turns a time
+# like 0.08 into "invalid number". Every curl here goes through this filter.
+curl() { command curl "$@" | tr -d '\r'; }
+
 mkdir -p bin
 go build -o bin/inventory ./cmd/inventory
 go build -o bin/orders ./cmd/orders
@@ -42,7 +46,7 @@ show_logs() {
 }
 faults() { curl -s -o /dev/null -X PUT -d "$1" http://localhost:9001/admin/faults; sleep 0.1; seen=$(wc -l < "$log"); }
 header() { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; echo; }
-field()  { python3 -c 'import json, sys; print(json.loads(sys.argv[2]).get(sys.argv[1], ""))' "$1" "$2"; }
+field()  { sed -nE "s/.*\"$1\":(\"([^\"]*)\"|([0-9.-]+)).*/\2\3/p" <<<"$2"; }  # flat JSON, no \" in values
 
 # order <sku> <qty> [port]
 order() {

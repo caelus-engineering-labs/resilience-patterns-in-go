@@ -6,6 +6,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Windows' curl ends its output lines with \r\n, and a stray \r turns a time
+# like 0.08 into "invalid number". Every curl here goes through this filter.
+curl() { command curl "$@" | tr -d '\r'; }
+
 mkdir -p bin
 go build -o bin/inventory ./cmd/inventory
 go build -o bin/orders ./cmd/orders
@@ -46,7 +50,7 @@ faults()  { curl -s -o /dev/null -X PUT -d "$1" http://localhost:9001/admin/faul
 circuit() { curl -s localhost:8090/healthz | sed -E 's/.*"inventory_circuit":"([^"]*)".*/\1/' | tr a-z A-Z; }
 header()  { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; echo; }
 tally()   { # tally <label> <orders> <start seconds>
-  printf '  => %s: %d orders in %.2fs, %d calls reached inventory\n' "$1" "$2" "$(echo "$(now) - $3" | bc)" "$inventory_calls"
+  printf '  => %s: %d orders in %.2fs, %d calls reached inventory\n' "$1" "$2" "$(awk -v a="$(now)" -v b="$3" 'BEGIN { print a - b }')" "$inventory_calls"
 }
 now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 

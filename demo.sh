@@ -10,6 +10,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Windows' curl ends its output lines with \r\n, and a stray \r turns a time
+# like 0.08 into "invalid number". Every curl here goes through this filter.
+curl() { command curl "$@" | tr -d '\r'; }
+
 strategies=(fixed-window sliding-log sliding-window token-bucket leaky-bucket)
 strategy=${1:-token-bucket}
 if [[ $strategy == all ]]; then

@@ -58,15 +58,18 @@ show_decisions() {
 }
 header() { printf '\n== %s ==\n' "$1"; shift; printf '   %s\n' "$@"; echo; }
 
-# one <client> <idx>: place one order, print a single line for it
-one() {
-  local client=$1 idx=$2 code t retry detail body
-  read -r code t < <(curl -s -o "bin/body.$client.$idx" -D "bin/hdr.$client.$idx" \
-    -w '%{http_code} %{time_total}\n' --max-time 10 -H "X-Client-ID: $client" \
-    -H 'Content-Type: application/json' -d '{"sku":"PHONE-X","qty":1}' http://localhost:8090/orders || true)
-  body=$(cat "bin/body.$client.$idx" 2>/dev/null || true)
-  retry=$(tr -d '\r' < "bin/hdr.$client.$idx" | sed -n 's/^Retry-After: //p')
-  rm -f "bin/body.$client.$idx" "bin/hdr.$client.$idx"
+# order_curl <client> <out> <url...>: POST one order per URL as <client>, body to
+# <out>, then a line "<url> <code> <time> <Retry-After>" per order.
+order_curl() {
+  local client=$1 out=$2; shift 2
+  curl -s -o "$out" -w '%{url} %{http_code} %{time_total} %header{retry-after}\n' --max-time 10 \
+    -H "X-Client-ID: $client" -H 'Content-Type: application/json' -d '{"sku":"PHONE-X","qty":1}' "$@" || true
+}
+
+# report <client> <idx> <code> <time> [retry]: print a single line for an order placed
+report() {
+  local client=$1 idx=$2 code=$3 t=$4 retry=${5:-} detail body
+  body=$(cat "bin/body.$client.$idx" 2>/dev/null || true); rm -f "bin/body.$client.$idx"
   case $code in
     201) detail="confirmed as $(sed -E 's/.*"id":"([^"]*)".*/\1/' <<<"$body")" ;;
     429) detail="too many requests, Retry-After: ${retry}s" ;;
@@ -75,10 +78,23 @@ one() {
   printf '  %-6s #%-2s ->  %s  %5.2fs  %s\n' "$client" "$idx" "$code" "$t" "$detail"
 }
 
-# burst <client> <from> <to>: those orders all at once, printed in order
+# one <client> <idx>: place one order, print a single line for it
+one() {
+  local client=$1 idx=$2 url code t retry
+  read -r url code t retry < <(order_curl "$client" "bin/body.$client.$idx" http://localhost:8090/orders)
+  report "$client" "$idx" "$code" "$t" "$retry"
+}
+
+# burst <client> <from> <to>: those orders all at once, printed in order.
+# One curl sends them all in parallel (-Z; ?n=[from-to] makes a request per n,
+# #1 is n). A curl per order started from the shell would not do: Git Bash on
+# Windows starts processes so slowly that they arrive one after another.
 burst() {
-  local client=$1 i
-  for i in $(seq "$2" "$3"); do one "$client" "$i" & done | sort -t'#' -k2 -n
+  local client=$1 url code t retry
+  order_curl "$client" "bin/body.$client.#1" -Z --parallel-immediate --parallel-max 50 \
+      "http://localhost:8090/orders?n=[$2-$3]" |
+    while read -r url code t retry; do report "$client" "${url##*=}" "$code" "$t" "$retry"; done |
+    sort -t'#' -k2 -n
 }
 
 # Sleep until the wall clock is <fraction> into a second (windows are aligned to seconds).

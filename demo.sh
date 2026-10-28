@@ -4,6 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Windows' curl ends its output lines with \r\n, and a stray \r turns a time
+# like 0.08 into "invalid number". Every curl here goes through this filter.
+curl() { command curl "$@" | tr -d '\r'; }
+
 mkdir -p bin
 go build -o bin/inventory ./cmd/inventory
 go build -o bin/orders ./cmd/orders
